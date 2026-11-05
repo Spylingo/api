@@ -29,6 +29,6 @@ export class WordsLanguageEntity {
   @JoinColumn({ name: 'word' })
   word: number;
 
-  @Column({ type: 'varchar', length: 30, nullable: false })
+  @Column({ type: 'varchar', length: 255, nullable: false })
   text: string;
 }

@@ -6,6 +6,12 @@ export class SeedMoreWords1792870800000 implements MigrationInterface {
   name = "SeedMoreWords1792870800000";
 
   public async up(queryRunner: QueryRunner): Promise<void> {
+    // Some seeded texts (multi-word phrases in other languages) are longer than
+    // the 30 characters the first schema allowed; without this a fresh database
+    // fails here. Widening an already wide column is harmless.
+    await queryRunner.query(
+      `ALTER TABLE "words_language_entity" ALTER COLUMN "text" TYPE character varying(255)`,
+    );
     const languages: { id: number; lang: string }[] = await queryRunner.query(
       `SELECT id, lang FROM "language_entity" WHERE "lang" = ANY($1)`,
       [WORD_LANGS],
