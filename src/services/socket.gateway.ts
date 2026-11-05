@@ -232,11 +232,19 @@ export class SocketGateway
   @SubscribeMessage("clue:send")
   handleClue(
     @ConnectedSocket() client: Socket,
-    @MessageBody() body: { text: string; count: number },
+    @MessageBody()
+    body: { text: string; count: number; type?: string; bet?: boolean },
   ) {
     return this.run(async () => {
       const { code, userId } = this.current(client);
-      await this.gameService.sendClue(userId, code, body?.text, body?.count);
+      await this.gameService.sendClue(
+        userId,
+        code,
+        body?.text,
+        body?.count,
+        body?.type,
+        body?.bet,
+      );
     });
   }
 
@@ -248,6 +256,28 @@ export class SocketGateway
     return this.run(async () => {
       const { code, userId } = this.current(client);
       await this.gameService.openCard(userId, code, Number(body?.id));
+    });
+  }
+
+  @SubscribeMessage("intercept:try")
+  handleIntercept(
+    @ConnectedSocket() client: Socket,
+    @MessageBody() body: { cardId: number },
+  ) {
+    return this.run(async () => {
+      const { code, userId } = this.current(client);
+      await this.gameService.tryIntercept(userId, code, Number(body?.cardId));
+    });
+  }
+
+  @SubscribeMessage("emote:send")
+  handleEmote(
+    @ConnectedSocket() client: Socket,
+    @MessageBody() body: { emote: string },
+  ) {
+    return this.run(async () => {
+      const { code, userId } = this.current(client);
+      await this.gameService.sendEmote(userId, code, body?.emote);
     });
   }
 

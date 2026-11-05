@@ -35,6 +35,19 @@ export class RoomEntity {
   @Column({ type: "integer", default: 2 })
   teamsCount: number;
 
+  @Column({ type: "varchar", length: 12, default: "classic" })
+  mode: string;
+
+  @Column({ type: "jsonb", default: () => "'{}'" })
+  modeParams: Record<string, unknown>;
+
+  @Column({
+    type: "jsonb",
+    default: () =>
+      `'{"trap":true,"dbl":false,"safe":false,"ciph":false,"bet":false,"part":false,"icp":false}'`,
+  })
+  mechanics: Record<string, boolean>;
+
   @ManyToOne(() => CategoryWordEntity, (category_words) => category_words.id, {
     nullable: true,
   })

@@ -22,7 +22,34 @@ import {
   WORDS_COUNTS,
 } from "@utils/constance";
 import { DefaultIdDto } from "@utils/class";
-import { buildDeal, maxTeamsForWords, TEAM_COLORS } from "./game.rules";
+import {
+  buildDeal,
+  coopTurns,
+  DEFAULT_MECHANICS,
+  maxTeamsForWords,
+  dealOptionsFor,
+  normalizeMechanics,
+  shadowSpeed,
+  TEAM_COLORS,
+  tournamentRounds,
+  translatorProblem,
+} from "./game.rules";
+
+/** Modes that can be created today. */
+const PLAYABLE_MODES: string[] = ["classic", "tournament", "translator", "coop", "solo"];
+
+/** Keeps only the parameters a mode knows, within their limits. */
+const cleanModeParams = (
+  mode: string,
+  params: Record<string, unknown> | undefined,
+): Record<string, unknown> =>
+  mode === "tournament"
+    ? { rounds: tournamentRounds(params) }
+    : mode === "coop"
+      ? { turns: coopTurns(params) }
+      : mode === "solo"
+        ? { speed: shadowSpeed(params) }
+        : {};
 
 @Injectable()
 export class RoomService {
@@ -126,7 +153,21 @@ export class RoomService {
       }
       room.countWords = createRoomDto.countWords;
 
-      const teamsCount = createRoomDto.teamsCount ?? 2;
+      // the Co-op mode is a single squad, every other mode has two to four
+      const wantedMode = createRoomDto.mode ?? "classic";
+      // Solo: the people against the Shadow, always two squads
+      const teamsCount =
+        wantedMode === "coop"
+          ? 1
+          : wantedMode === "solo"
+            ? 2
+            : (createRoomDto.teamsCount ?? 2);
+      if (wantedMode !== "coop" && teamsCount < 2) {
+        throw new HttpException(
+          errorMessageValidation.isNotFound("teams count"),
+          HttpStatus.BAD_REQUEST,
+        );
+      }
       if (teamsCount > maxTeamsForWords(createRoomDto.countWords)) {
         throw new HttpException(
           errorMessageValidation.isNotFound("teams count"),
@@ -134,6 +175,21 @@ export class RoomService {
         );
       }
       room.teamsCount = teamsCount;
+
+      // only these modes are playable until the others ship
+      const mode = createRoomDto.mode ?? "classic";
+      if (!PLAYABLE_MODES.includes(mode)) {
+        throw new HttpException(
+          errorMessageValidation.isNotFound("mode"),
+          HttpStatus.BAD_REQUEST,
+        );
+      }
+      room.mode = mode;
+      room.modeParams = cleanModeParams(mode, createRoomDto.modeParams);
+      room.mechanics = normalizeMechanics(
+        createRoomDto.mechanics,
+        DEFAULT_MECHANICS,
+      );
 
       if (createRoomDto.translationCard) {
         const language = await this.language.findOne({
@@ -151,6 +207,20 @@ export class RoomService {
       } else {
         room.translationCard = false;
         room.translationWords = undefined;
+      }
+
+      if (
+        mode === "translator" &&
+        translatorProblem(
+          !!createRoomDto.translationCard,
+          createRoomDto.languageWords,
+          createRoomDto.translationWords,
+        )
+      ) {
+        throw new HttpException(
+          errorMessageValidation.isNotFound("translation"),
+          HttpStatus.BAD_REQUEST,
+        );
       }
 
       room.status = RoomStatus.START;
@@ -320,7 +390,13 @@ export class RoomService {
     }
 
     const starterIndex = Math.floor(Math.random() * teams.length);
-    const deal = buildDeal(total, teams.length, starterIndex);
+    const deal = buildDeal(
+      total,
+      teams.length,
+      starterIndex,
+      dealOptionsFor(normalizeMechanics(room.mechanics)),
+    );
+    const cardLanguage = Number(room.languageWords?.id ?? room.languageWords);
 
     await this.roomWords
       .createQueryBuilder()
@@ -337,10 +413,25 @@ export class RoomService {
         newWordRoom.team = card.kind === "team" ? teams[card.team].id : null;
         newWordRoom.typeWords =
           card.kind === "team"
-            ? WordType.ANSWER
-            : card.kind === "assassin"
+            ? card.safe
+              ? WordType.SAFE
+              : WordType.ANSWER
+            : card.kind === "trap"
               ? WordType.REMOVE
-              : WordType.SKIP;
+              : card.kind === "double"
+                ? WordType.DOUBLE
+                : WordType.SKIP;
+        newWordRoom.cipherLang = null;
+        if (card.cipher) {
+          // shown in another language than the board's, when the word has one
+          const [other] = await this.words.query(
+            `SELECT "language" FROM words_language_entity
+              WHERE "word" = $1 AND "language" <> $2
+              ORDER BY RANDOM() LIMIT 1`,
+            [words[key].id, cardLanguage],
+          );
+          newWordRoom.cipherLang = other ? Number(other.language) : null;
+        }
         await this.roomWords.save(newWordRoom);
       }),
     );
@@ -383,10 +474,53 @@ export class RoomService {
       regenerate = true;
     }
 
+    if (settings.mode !== undefined || settings.modeParams !== undefined) {
+      const mode = settings.mode ?? room.mode ?? "classic";
+      if (!PLAYABLE_MODES.includes(mode)) {
+        throw bad("mode");
+      }
+      // entering or leaving the Co-op mode changes the number of squads
+      if (mode === "coop" && settings.teamsCount === undefined) {
+        settings.teamsCount = 1;
+      } else if (mode === "solo" && settings.teamsCount === undefined) {
+        settings.teamsCount = 2;
+      } else if (
+        mode !== "coop" &&
+        settings.teamsCount === undefined &&
+        Number(room.teamsCount) === 1
+      ) {
+        settings.teamsCount = 2;
+      }
+      room.mode = mode;
+      room.modeParams = cleanModeParams(
+        mode,
+        settings.modeParams ?? room.modeParams,
+      );
+    }
+    if (settings.mechanics !== undefined) {
+      const before = normalizeMechanics(room.mechanics);
+      const after = normalizeMechanics(settings.mechanics, before);
+      if (
+        JSON.stringify(dealOptionsFor(after)) !==
+        JSON.stringify(dealOptionsFor(before))
+      ) {
+        // Traps, the Double agent, Safes and Ciphers are part of the deal:
+        // the board must be dealt again
+        regenerate = true;
+      }
+      room.mechanics = after;
+    }
+
     const maxTeams = maxTeamsForWords(Number(room.countWords));
     const currentTeams = Number(room.teamsCount ?? 2);
     if (settings.teamsCount !== undefined) {
-      if (![2, 3, 4].includes(settings.teamsCount) || settings.teamsCount > maxTeams) {
+      const coop = room.mode === "coop";
+      if (
+        ![1, 2, 3, 4].includes(settings.teamsCount) ||
+        (coop ? settings.teamsCount !== 1 : settings.teamsCount < 2) ||
+        (room.mode === "solo" && settings.teamsCount !== 2) ||
+        settings.teamsCount > maxTeams
+      ) {
         throw bad("teams count");
       }
       if (settings.teamsCount !== currentTeams) {
@@ -473,6 +607,19 @@ export class RoomService {
       const usable = await this.countUsableWords(Number(room.categoryWords));
       if (usable < Number(room.countWords)) {
         throw bad("words");
+      }
+    }
+
+    if (room.mode === "translator") {
+      const id = (v: any) => (v == null ? null : Number(v?.id ?? v));
+      if (
+        translatorProblem(
+          !!room.translationCard,
+          id(room.languageWords),
+          id(room.translationWords),
+        )
+      ) {
+        throw bad("translation");
       }
     }
 

@@ -99,6 +99,18 @@
       "**/*.(t|j)s"
     ],
     "coverageDirectory": "../coverage",
-    "testEnvironment": "node"
+    "testEnvironment": "node",
+    "modulePaths": [
+      "<rootDir>"
+    ],
+    "moduleNameMapper": {
+      "^@entities$": "<rootDir>/entities",
+      "^@services$": "<rootDir>/services",
+      "^@modules$": "<rootDir>/modules",
+      "^@controllers$": "<rootDir>/controllers",
+      "^@middleware$": "<rootDir>/middleware",
+      "^@dto/(.*)$": "<rootDir>/dto/$1",
+      "^@utils/(.*)$": "<rootDir>/utils/$1"
+    }
   }
 }

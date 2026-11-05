@@ -12,10 +12,12 @@ import { RoomStatus, WordType } from "@utils/constance";
 import { RedisService } from "./redis.service";
 import { RoomService } from "./room.service";
 import { SocialService } from "./social.service";
+import { EmoteLimiter, isEmoteId } from "./emotes";
 import {
   CardState,
   EndReason,
   GameError,
+  CardKind,
   GameState,
   PlayerState,
   Role,
@@ -26,15 +28,28 @@ import {
 } from "./game.types";
 import {
   aliveTeams,
-  effectiveKind,
-  lastStandingReason,
+  betDelta,
+  clueProblem,
+  clueTries,
+  freshClueTypesLeft,
+  INTERCEPT_WINDOW_MS,
+  isClueType,
+  LEGACY_MECHANICS,
+  coopTurns,
+  maxAgentsFor,
   maxPlayersFor,
   maxTeamsForWords,
   nextAliveTeam,
+  normalizeMechanics,
+  pickShadowCards,
+  placePoints,
+  rankRound,
   rotateTo,
+  shadowSpeed,
+  tournamentRounds,
+  tournamentWinner,
 } from "./game.rules";
 
-const MAX_AGENTS = 5; // plus one leader: a team seats up to 6
 const MIN_TEAM_SIZE = 2;
 const RECONNECT_GRACE_MS = 30_000;
 const MAX_CLUE_LENGTH = 30;
@@ -58,6 +73,7 @@ export class GameService {
   private readonly turnTimers = new Map<string, NodeJS.Timeout>();
   private readonly leaveTimers = new Map<string, NodeJS.Timeout>();
   private roomsChangedTimer?: NodeJS.Timeout;
+  private readonly emotes = new EmoteLimiter();
 
   constructor(
     private readonly redis: RedisService,
@@ -113,13 +129,27 @@ export class GameService {
       cached.endVotes ??= [];
       // games cached before rooms could have more than two teams
       cached.teams ??= [...LEGACY_TEAMS];
-      cached.eliminations ??= [];
+      // squads are no longer eliminated: a game saved with eliminations plays on with everyone
+      cached.eliminations = [];
+      cached.bonusTries ??= {};
+      cached.clueTypesLeft ??= {};
+      for (const card of cached.cards ?? []) {
+        const legacy = card.kind as string;
+        if (legacy === "neutral") card.kind = "witness";
+        if (legacy === "assassin") card.kind = "trap";
+      }
       cached.order ??=
         cached.phase === "lobby" || !cached.firstTeam
           ? []
           : rotateTo(cached.teams, cached.firstTeam);
       if (cached.settings) {
         cached.settings.teamsCount ??= cached.teams.length;
+        cached.settings.mode ??= "classic";
+        cached.settings.modeParams ??= {};
+        cached.settings.mechanics = normalizeMechanics(
+          cached.settings.mechanics,
+          LEGACY_MECHANICS,
+        );
       }
       // the room row can be removed behind our back (admin, REST delete)
       const rows = await this.roomRepo.query(
@@ -198,6 +228,8 @@ export class GameService {
       teams: [],
       order: [],
       eliminations: [],
+      bonusTries: {},
+      clueTypesLeft: {},
     };
     this.applyRoom(state, room, extra, true);
     // A room whose game was already finished starts a new lobby.
@@ -210,7 +242,8 @@ export class GameService {
   private async loadExtra(roomId: number) {
     const [row] = await this.roomRepo.query(
       `SELECT r.creator, r.status, r."categoryWords" AS category,
-              r."countWords" AS count, r."teamsCount" AS teams
+              r."countWords" AS count, r."teamsCount" AS teams,
+              r.mode, r."modeParams" AS "modeParams", r.mechanics
          FROM room_entity r
         WHERE r.id = $1`,
       [roomId],
@@ -222,7 +255,16 @@ export class GameService {
         WHERE c.id = $1`,
       [row.category],
     );
+    const languages = await this.roomRepo.query(
+      `SELECT id, lang FROM language_entity`,
+    );
     return {
+      languageCodes: Object.fromEntries(
+        languages.map((l: { id: number; lang: string }) => [
+          Number(l.id),
+          String(l.lang).toUpperCase(),
+        ]),
+      ) as Record<number, string>,
       categoryTexts: categoryTexts.map((r: { l: number; t: string }) => ({
         l: Number(r.l),
         t: r.t,
@@ -232,6 +274,9 @@ export class GameService {
       category: Number(row.category),
       count: Number(row.count),
       teams: Number(row.teams ?? 2),
+      mode: (row.mode ?? "classic") as RoomSettings["mode"],
+      modeParams: (row.modeParams ?? {}) as Record<string, unknown>,
+      mechanics: normalizeMechanics(row.mechanics),
     };
   }
 
@@ -258,6 +303,9 @@ export class GameService {
       timeForRound: r.timeForRound,
       timeForGuess: r.timeForGuess,
       teamsCount: extra.teams,
+      mode: extra.mode,
+      modeParams: extra.modeParams,
+      mechanics: extra.mechanics,
     };
     const roomTeams = [...(r.teams ?? [])].sort(
       (a: any, b: any) => a.id - b.id,
@@ -276,10 +324,12 @@ export class GameService {
         const type = rw.typeWords;
         const kind =
           type === WordType.REMOVE
-            ? "assassin"
+            ? "trap"
             : type === WordType.SKIP
-              ? "neutral"
-              : colorByTeam.get(Number(rw.team?.id ?? rw.team));
+              ? "witness"
+              : type === WordType.DOUBLE
+                ? "double"
+                : colorByTeam.get(Number(rw.team?.id ?? rw.team));
         return {
           id: rw.id,
           texts: (rw.words?.languages ?? []).map((wl: any) => ({
@@ -288,6 +338,15 @@ export class GameService {
           })),
           kind,
           revealed: !!rw.guessWord,
+          ...(type === WordType.SAFE ? { safe: true } : {}),
+          ...(rw.cipherLang
+            ? {
+                cipher: {
+                  lang: Number(rw.cipherLang),
+                  code: extra.languageCodes[Number(rw.cipherLang)] ?? "",
+                },
+              }
+            : {}),
         };
       });
   }
@@ -295,11 +354,17 @@ export class GameService {
   // ----------------------------------------------------------------- views
 
   private remaining(state: GameState, team: TeamColor) {
-    return state.cards.filter((c) => c.kind === team && !c.revealed).length;
+    const unopened = state.cards.filter(
+      (c) => c.kind === team && !c.revealed,
+    ).length;
+    // a turned Double agent counts as a word the squad has already found
+    const turned = state.cards.filter((c) => c.claimedBy === team).length;
+    return Math.max(0, unopened - turned);
   }
 
   private eliminated(state: GameState): TeamColor[] {
-    return state.eliminations.map((e) => e.team);
+    // Traps no longer knock a squad out; kept so the turn helpers stay generic
+    return [];
   }
 
   /** Turn order of the running game; falls back to the room teams. */
@@ -309,6 +374,57 @@ export class GameService {
 
   private alive(state: GameState): TeamColor[] {
     return aliveTeams(this.turnOrder(state), this.eliminated(state));
+  }
+
+  /** The bot squad of the Solo handler mode (the room's second squad); null in the other modes. */
+  private shadowTeam(state: GameState): TeamColor | null {
+    return state.settings.mode === "solo" ? (state.teams[1] ?? null) : null;
+  }
+
+  /** The squads people sit in. */
+  private humanTeams(state: GameState): TeamColor[] {
+    const shadow = this.shadowTeam(state);
+    return state.teams.filter((team) => team !== shadow);
+  }
+
+  /**
+   * The Shadow plays its turn at once: it opens `speed` of its own closed
+   * words. Saving them and the win check happen after the action (`settleShadow`).
+   */
+  private playShadow(state: GameState) {
+    const shadow = this.shadowTeam(state);
+    if (!shadow) {
+      return;
+    }
+    const closed = state.cards
+      .filter((c) => c.kind === shadow && !c.revealed)
+      .map((c) => c.id);
+    const opened = pickShadowCards(closed, shadowSpeed(state.settings.modeParams));
+    for (const id of opened) {
+      state.cards.find((c) => c.id === id)!.revealed = true;
+    }
+    state.pendingShadow = [...(state.pendingShadow ?? []), ...opened];
+  }
+
+  /** Saves and announces the cards the Shadow opened, and ends the game if it found all its words. */
+  private async settleShadow(state: GameState) {
+    const opened = state.pendingShadow;
+    if (!opened?.length) {
+      return;
+    }
+    state.pendingShadow = [];
+    for (const id of opened) {
+      await this.roomWordsRepo.update(id, { guessWord: true });
+    }
+    this.emitEvent(state.code, "shadow:opened", { cardIds: opened });
+    const shadow = this.shadowTeam(state);
+    if (
+      shadow &&
+      state.phase !== "ended" &&
+      this.remaining(state, shadow) === 0
+    ) {
+      await this.endGame(state, shadow, "shadow");
+    }
   }
 
   /** The queued settings for the clients; a new password is never sent, only that it changes. */
@@ -352,13 +468,28 @@ export class GameService {
         id: c.id,
         texts: c.texts,
         revealed: c.revealed,
-        kind: c.revealed || seesAll ? c.kind : null,
+        // the Double agent shows what it is once somebody has looked at it
+        kind: c.revealed || seesAll || c.doubleSeen ? c.kind : null,
+        ...(c.revealed || seesAll ? { safe: c.safe } : {}),
+        ...(c.cipher ? { cipher: c.cipher } : {}),
+        ...(c.doubleSeen ? { doubleSeen: c.doubleSeen } : {}),
+        ...(c.claimedBy ? { claimedBy: c.claimedBy } : {}),
       })),
       teams:
         state.phase === "lobby" || !state.order.length
           ? state.teams
           : state.order,
       eliminations: state.eliminations,
+      tournament: state.tournament ?? null,
+      coop: state.coop ?? null,
+      shadowTeam: this.shadowTeam(state),
+      intercept:
+        state.interceptOpenUntil && state.interceptOpenUntil > Date.now()
+          ? { until: state.interceptOpenUntil, tried: state.intercepted ?? [] }
+          : null,
+      ...(me?.team && state.clueTypesLeft[me.team]
+        ? { clueTypesLeft: state.clueTypesLeft[me.team] }
+        : {}),
       maxPlayers: maxPlayersFor(state.settings.teamsCount),
       score: Object.fromEntries(
         state.teams.map((team) => [team, this.remaining(state, team)]),
@@ -410,11 +541,25 @@ export class GameService {
         // room was destroyed inside fn
         return result;
       }
+      await this.checkCoopDefeat(state);
+      await this.settleShadow(state);
       await this.save(state);
       this.ensureTimer(state);
       await this.broadcast(state);
       return result;
     });
+  }
+
+  /** The Co-op squad lost when its last turn is over and the words are not all found. */
+  private async checkCoopDefeat(state: GameState) {
+    const coop = state.coop;
+    if (
+      coop &&
+      (state.phase === "clue" || state.phase === "guess") &&
+      coop.turns >= coop.limit
+    ) {
+      await this.endGame(state, null, "turns");
+    }
   }
 
   // ---------------------------------------------------------------- timers
@@ -485,8 +630,46 @@ export class GameService {
     return Object.values(state.players).filter((p) => p.team === team);
   }
 
+  /** Tournament bonus or penalty of the round in progress. */
+  private addRoundPoints(state: GameState, team: TeamColor, points: number) {
+    if (!state.tournament || points === 0) {
+      return;
+    }
+    const bonus = state.tournament.roundBonus;
+    bonus[team] = (bonus[team] ?? 0) + points;
+  }
+
+  /** Pays out the bet of the clue that is ending: +1 try next turn for a full find, −1 otherwise. */
+  private settleBet(state: GameState) {
+    const clue = state.clues[state.clues.length - 1];
+    if (!clue || clue.settled || !clue.bet) {
+      return;
+    }
+    clue.settled = true;
+    const delta = betDelta(clue);
+    if (delta !== 0) {
+      if (state.tournament) {
+        // a Tournament pays in points: +2 for a full find, −1 otherwise
+        this.addRoundPoints(state, clue.team, delta > 0 ? 2 : -1);
+      } else {
+        state.bonusTries[clue.team] = (state.bonusTries[clue.team] ?? 0) + delta;
+      }
+      this.emitEvent(state.code, "bet:settled", { team: clue.team, delta });
+    }
+  }
+
   /** Passes the turn to the next team still in the game. */
   private switchTurn(state: GameState) {
+    this.settleBet(state);
+    if (state.coop) {
+      state.coop.turns += 1;
+    }
+    if (state.tournament && state.turnTeam) {
+      const turns = state.tournament.roundTurns;
+      turns[state.turnTeam] = (turns[state.turnTeam] ?? 0) + 1;
+    }
+    state.interceptOpenUntil = null;
+    state.intercepted = [];
     const next = nextAliveTeam(
       this.turnOrder(state),
       this.eliminated(state),
@@ -494,6 +677,15 @@ export class GameService {
     );
     if (next) {
       state.turnTeam = next;
+      if (next === this.shadowTeam(state)) {
+        // the Shadow acts in the gap and the people play again
+        this.playShadow(state);
+        state.turnTeam = nextAliveTeam(
+          this.turnOrder(state),
+          this.eliminated(state),
+          next,
+        );
+      }
     }
     state.cardVotes = {};
     state.endVotes = [];
@@ -509,40 +701,80 @@ export class GameService {
   }
 
   /**
-   * Knocks `team` out of the running game. Ends the game when at most one team
-   * is left, otherwise passes the turn on if it was this team's.
-   * Returns true when the game ended.
+   * Springs a Trap on `team`: it loses the turn, and one of its words that was
+   * already found is classified again under a new word of the same category.
+   * With nothing to close or no spare word the squad only loses the turn.
    */
-  private async eliminate(
+  private async springTrap(state: GameState, team: TeamColor, trapId: number) {
+    this.addRoundPoints(state, team, -1);
+    if (state.coop) {
+      // in the Co-op mode a Trap burns one more turn
+      state.coop.turns += 1;
+    }
+    const found = state.cards.filter(
+      (c) => c.kind === team && c.revealed && c.id !== trapId,
+    );
+    if (found.length === 0) {
+      return;
+    }
+    const lost = found[Math.floor(Math.random() * found.length)];
+    const replacement = await this.pickReplacementWord(state);
+    if (!replacement) {
+      return;
+    }
+    const lostTexts = lost.texts;
+    lost.texts = replacement.texts;
+    lost.revealed = false;
+    await this.roomWordsRepo.update(lost.id, {
+      words: replacement.wordId as any,
+      guessWord: false,
+    });
+    this.emitEvent(state.code, "card:reclosed", {
+      cardId: lost.id,
+      team,
+      lost: lostTexts,
+      texts: lost.texts,
+    });
+  }
+
+  /** A random unused word of the room's category, with its translations. */
+  private async pickReplacementWord(
     state: GameState,
-    team: TeamColor,
-    cardId: number | null,
-    userId: number | null,
-  ): Promise<boolean> {
-    if (this.eliminated(state).includes(team)) {
-      return false;
+  ): Promise<{ wordId: number; texts: { l: number; t: string }[] } | null> {
+    const [row] = await this.roomRepo.query(
+      `SELECT w.id
+         FROM words_entity w
+        WHERE w.lang = false
+          AND EXISTS (
+                SELECT 1 FROM category_list_words_entity c
+                 WHERE c.word = w.id
+                   AND (c.category = $1
+                        OR EXISTS (SELECT 1 FROM category_word_entity cw
+                                    WHERE cw.id = $1 AND cw."isAll")))
+          AND NOT EXISTS (
+                SELECT 1 FROM room_words_entity rw
+                 WHERE rw.room = $2 AND rw.words = w.id)
+          AND EXISTS (SELECT 1 FROM words_language_entity wl WHERE wl.word = w.id)
+        ORDER BY RANDOM()
+        LIMIT 1`,
+      [state.settings.categoryWords, state.roomId],
+    );
+    if (!row) {
+      return null;
     }
-    state.eliminations.push({ team, cardId, userId });
-    state.cardVotes = {};
-    state.endVotes = [];
-    this.emitEvent(state.code, "team:eliminated", { team, cardId, userId });
-    const alive = this.alive(state);
-    if (alive.length === 1) {
-      await this.endGame(
-        state,
-        alive[0],
-        lastStandingReason(state.teams.length, cardId !== null),
-      );
-      return true;
-    }
-    if (alive.length === 0) {
-      await this.endGame(state, null, "abandoned");
-      return true;
-    }
-    if (team === state.turnTeam) {
-      this.switchTurn(state);
-    }
-    return false;
+    const texts = await this.roomRepo.query(
+      `SELECT wl."language" AS l, wl.text AS t
+         FROM words_language_entity wl
+        WHERE wl.word = $1`,
+      [row.id],
+    );
+    return {
+      wordId: Number(row.id),
+      texts: texts.map((r: { l: number; t: string }) => ({
+        l: Number(r.l),
+        t: r.t,
+      })),
+    };
   }
 
   private async setStatus(roomId: number, status: RoomStatus) {
@@ -554,6 +786,15 @@ export class GameService {
     winner: TeamColor | null,
     reason: EndReason,
   ) {
+    if (winner && reason === "words" && winner === this.shadowTeam(state)) {
+      reason = "shadow";
+    }
+    if (state.tournament && winner && reason === "words") {
+      // a round of a tournament: the finisher is not the tournament winner yet
+      const final = this.finishRound(state, winner);
+      reason = final.last ? "words" : "round";
+      winner = final.last ? final.winner : winner;
+    }
     state.phase = "ended";
     state.winner = winner;
     state.reason = reason;
@@ -564,7 +805,8 @@ export class GameService {
     this.emitEvent(state.code, "game:ended", { winner, reason });
     await this.applyPendingSettings(state);
 
-    if (winner) {
+    // a tournament counts for the profile only once it is over
+    if (winner && reason !== "round") {
       for (const player of Object.values(state.players)) {
         if (!player.team) {
           continue;
@@ -576,6 +818,54 @@ export class GameService {
         );
       }
     }
+  }
+
+  /**
+   * Scores the finished round: points for the place plus the round's bonuses.
+   * On the last round also names the tournament winner.
+   */
+  private finishRound(
+    state: GameState,
+    roundWinner: TeamColor,
+  ): { last: boolean; winner: TeamColor | null } {
+    const t = state.tournament!;
+    const places = rankRound(
+      state.teams.map((team) => ({
+        team,
+        remaining: this.remaining(state, team),
+        turns: t.roundTurns[team] ?? 0,
+      })),
+      roundWinner,
+    );
+    const place: Partial<Record<TeamColor, number>> = {};
+    const total: Partial<Record<TeamColor, number>> = {};
+    places.forEach((team, i) => {
+      place[team] = placePoints(places.length, i);
+      total[team] = place[team]! + (t.roundBonus[team] ?? 0);
+      t.points[team] = (t.points[team] ?? 0) + total[team]!;
+      t.turns[team] = (t.turns[team] ?? 0) + (t.roundTurns[team] ?? 0);
+    });
+    t.history.push({
+      round: t.round,
+      winner: roundWinner,
+      places,
+      place,
+      bonus: { ...t.roundBonus },
+      total,
+    });
+    const last = t.round >= t.rounds;
+    return {
+      last,
+      winner: last
+        ? tournamentWinner(
+            state.teams.map((team) => ({
+              team,
+              points: t.points[team] ?? 0,
+              turns: t.turns[team] ?? 0,
+            })),
+          )
+        : roundWinner,
+    };
   }
 
   /** Settings the host queued during the game take effect now; a failing set is dropped. */
@@ -593,31 +883,23 @@ export class GameService {
   }
 
   /**
-   * A team cannot go on without a leader and a guesser: it is eliminated.
-   * When every team still in the game fell apart at once, the game is abandoned.
+   * A squad cannot go on without a handler and an agent: the operation is
+   * aborted for everyone.
    */
   private async abortIfBroken(state: GameState) {
     if (state.phase !== "clue" && state.phase !== "guess") {
       return;
     }
-    const alive = this.alive(state);
-    const broken = alive.filter((team) => {
+    const shadow = this.shadowTeam(state);
+    const broken = this.alive(state).some((team) => {
+      if (team === shadow) return false;
       const members = this.teamMembers(state, team);
       const hasLeader = members.some((m) => m.role === "leader");
       const hasGuesser = members.some((m) => m.role === "player");
       return !hasLeader || !hasGuesser;
     });
-    if (broken.length === 0) {
-      return;
-    }
-    if (broken.length === alive.length) {
+    if (broken) {
       await this.endGame(state, null, "abandoned");
-      return;
-    }
-    for (const team of broken) {
-      if (await this.eliminate(state, team, null, null)) {
-        return;
-      }
     }
   }
 
@@ -766,9 +1048,6 @@ export class GameService {
         state.clues = state.clues.map((c) =>
           c.userId === fromId ? { ...c, userId: to.id } : c,
         );
-        state.eliminations = state.eliminations.map((e) =>
-          e.userId === fromId ? { ...e, userId: to.id } : e,
-        );
         if (state.endedBy === fromId) state.endedBy = to.id;
         clearTimeout(this.leaveTimers.get(`${code}:${fromId}`));
         this.leaveTimers.delete(`${code}:${fromId}`);
@@ -878,6 +1157,12 @@ export class GameService {
       timeForRound: settings.timeForRound,
       timeForGuess: settings.timeForGuess,
       teamsCount: settings.teamsCount,
+      mechanics: JSON.stringify(settings.mechanics),
+      mode: settings.mode,
+      rounds:
+        settings.mode === "tournament"
+          ? tournamentRounds(settings.modeParams)
+          : null,
     };
   }
 
@@ -895,7 +1180,7 @@ export class GameService {
       target.role = null;
       return;
     }
-    if (!state.teams.includes(team)) {
+    if (!state.teams.includes(team) || team === this.shadowTeam(state)) {
       throw new GameError("INVALID");
     }
     if (role !== "leader" && role !== "player") {
@@ -909,7 +1194,8 @@ export class GameService {
     }
     if (
       role === "player" &&
-      others.filter((m) => m.role === "player").length >= MAX_AGENTS
+      others.filter((m) => m.role === "player").length >=
+        maxAgentsFor(state.settings.teamsCount)
     ) {
       throw new GameError("TEAM_FULL");
     }
@@ -995,6 +1281,9 @@ export class GameService {
       "timeForRound",
       "timeForGuess",
       "teamsCount",
+      "mechanics",
+      "mode",
+      "modeParams",
     ];
     return Object.fromEntries(
       Object.entries(patch ?? {}).filter(([k]) => allowed.includes(k)),
@@ -1074,6 +1363,8 @@ export class GameService {
       // a finished game's order no longer matches the room's teams
       state.order = [];
       state.eliminations = [];
+      state.bonusTries = {};
+      state.clueTypesLeft = {};
     }
     const after = this.describeSettings(state.settings);
     const changes: SettingChange[] = Object.keys(after)
@@ -1108,7 +1399,7 @@ export class GameService {
 
   /** Every team needs a leader and enough members. */
   private assertCanBegin(state: GameState) {
-    for (const team of state.teams) {
+    for (const team of this.humanTeams(state)) {
       const members = this.teamMembers(state, team);
       if (
         members.length < MIN_TEAM_SIZE ||
@@ -1122,8 +1413,10 @@ export class GameService {
   /** Turns a prepared lobby into a running game. */
   private async begin(state: GameState, code: string) {
     // classic rules: the side with one card more begins
-    let first = state.teams[0];
-    for (const team of state.teams) {
+    // against the Shadow the people always begin
+    const candidates = this.humanTeams(state);
+    let first = candidates[0];
+    for (const team of candidates) {
       if (this.remaining(state, team) > this.remaining(state, first)) {
         first = team;
       }
@@ -1132,6 +1425,29 @@ export class GameService {
     state.turnTeam = first;
     state.order = rotateTo(state.teams, first);
     state.eliminations = [];
+    state.bonusTries = {};
+    state.clueTypesLeft = {};
+    if (state.settings.mode === "tournament") {
+      const rounds = tournamentRounds(state.settings.modeParams);
+      const t = (state.tournament ??= {
+        round: 1,
+        rounds,
+        points: {},
+        turns: {},
+        roundBonus: {},
+        roundTurns: {},
+        history: [],
+      });
+      t.rounds = rounds;
+      t.roundBonus = {};
+      t.roundTurns = {};
+    } else {
+      state.tournament = undefined;
+    }
+    state.coop =
+      state.settings.mode === "coop"
+        ? { turns: 0, limit: coopTurns(state.settings.modeParams) }
+        : undefined;
     state.cardVotes = {};
     state.endVotes = [];
     state.phase = "clue";
@@ -1146,7 +1462,14 @@ export class GameService {
     this.emitEvent(code, "game:started", { team: state.firstTeam });
   }
 
-  async sendClue(userId: number, code: string, text: string, count: number) {
+  async sendClue(
+    userId: number,
+    code: string,
+    text: string,
+    count: number,
+    type: unknown = "word",
+    bet: unknown = false,
+  ) {
     await this.mutate(code, (state) => {
       const me = this.player(state, userId);
       if (state.phase !== "clue") {
@@ -1159,28 +1482,159 @@ export class GameService {
         throw new GameError("NOT_YOUR_TURN");
       }
       const clean = typeof text === "string" ? text.trim() : "";
+      const kind = type ?? "word";
+      if (!isClueType(kind) || (bet !== undefined && typeof bet !== "boolean")) {
+        throw new GameError("CLUE_INVALID");
+      }
+      const { mechanics } = state.settings;
+      if ((kind !== "word" && !mechanics.part) || (bet === true && !mechanics.bet)) {
+        throw new GameError("CLUE_INVALID");
+      }
+      // letters and rhymes always point at one card
+      const cards = kind === "letters" || kind === "rhyme" ? 1 : count;
       if (
         !clean ||
         clean.length > MAX_CLUE_LENGTH ||
-        !Number.isInteger(count) ||
-        count < 0 ||
-        count > this.remaining(state, me.team)
+        !Number.isInteger(cards) ||
+        cards < 0 ||
+        cards > this.remaining(state, me.team) ||
+        (bet === true && cards === 0)
       ) {
         throw new GameError("INVALID");
       }
+      if (kind !== "word") {
+        const left = (state.clueTypesLeft[me.team] ??= freshClueTypesLeft());
+        if (left[kind] <= 0) {
+          throw new GameError("CLUE_TYPE_EXHAUSTED");
+        }
+        const boardWords = state.cards.flatMap((c) =>
+          c.texts.map((x) => x.t.toLowerCase()),
+        );
+        const problem = clueProblem(kind, clean, boardWords);
+        if (problem) {
+          throw new GameError(problem);
+        }
+        left[kind] -= 1;
+      }
+      // a bet with the bonus (or penalty) of the previous one: used up now
+      const triesOn = mechanics.bet || mechanics.icp;
+      const bonus = triesOn ? (state.bonusTries[me.team] ?? 0) : 0;
+      delete state.bonusTries[me.team];
       state.clues.push({
         team: me.team,
         text: clean,
-        count,
+        count: cards,
         userId,
         at: Date.now(),
         guessed: 0,
         miss: false,
+        type: kind,
+        bet: bet === true,
+        // tries are only limited in rooms that play with bets or interceptions
+        ...(triesOn ? { tries: clueTries(cards, bonus) } : {}),
+        opened: 0,
       });
       state.phase = "guess";
       state.cardVotes = {};
       state.endVotes = [];
       state.deadline = Date.now() + state.settings.timeForRound * 1000;
+      state.interceptOpenUntil = null;
+      state.intercepted = [];
+      if (mechanics.icp && this.interceptors(state).length > 0) {
+        // the other squads get a head start; the guessing time starts after it
+        state.interceptOpenUntil = Date.now() + INTERCEPT_WINDOW_MS;
+        state.deadline += INTERCEPT_WINDOW_MS;
+        this.emitEvent(code, "intercept:open", {
+          team: me.team,
+          until: state.interceptOpenUntil,
+        });
+      }
+    });
+  }
+
+  /** Squads other than the one on turn that have an agent online. */
+  private interceptors(state: GameState): TeamColor[] {
+    return state.teams.filter(
+      (team) =>
+        team !== state.turnTeam &&
+        this.teamMembers(state, team).some(
+          (m) => m.role === "player" && m.online,
+        ),
+    );
+  }
+
+  /** Ends the window now; the guessing time it ate is given back. */
+  private closeInterceptWindow(state: GameState) {
+    const until = state.interceptOpenUntil;
+    if (until && until > Date.now() && state.deadline !== null && !state.paused) {
+      state.deadline -= until - Date.now();
+    }
+    state.interceptOpenUntil = null;
+  }
+
+  /**
+   * An agent of another squad names a card of the squad on turn. Each squad has
+   * one attempt per turn; the first hit closes the window. A hit opens the card
+   * for its owner and earns the interceptors a try; a miss costs one.
+   */
+  async tryIntercept(userId: number, code: string, cardId: number) {
+    await this.mutate(code, async (state) => {
+      const me = this.player(state, userId);
+      if (!state.settings.mechanics.icp) {
+        throw new GameError("INTERCEPT_CLOSED");
+      }
+      if (state.paused) {
+        throw new GameError("PAUSED");
+      }
+      if (
+        state.phase !== "guess" ||
+        !state.interceptOpenUntil ||
+        state.interceptOpenUntil <= Date.now()
+      ) {
+        throw new GameError("INTERCEPT_CLOSED");
+      }
+      // leaders and the squad on turn cannot intercept
+      if (!me.team || me.role !== "player" || me.team === state.turnTeam) {
+        throw new GameError("INTERCEPT_NOT_ALLOWED");
+      }
+      state.intercepted ??= [];
+      if (state.intercepted.includes(me.team)) {
+        throw new GameError("INTERCEPT_USED");
+      }
+      const card = state.cards.find((c) => c.id === cardId);
+      if (!card || card.revealed) {
+        throw new GameError("INVALID");
+      }
+      state.intercepted.push(me.team);
+      const owner = state.turnTeam;
+      // only a card of the squad whose clue it is can be intercepted;
+      // a Trap, a Witness or anybody else's card is just a miss
+      const hit = card.kind === owner;
+      if (state.tournament) {
+        this.addRoundPoints(state, me.team, hit ? 1 : -1);
+      } else {
+        state.bonusTries[me.team] = (state.bonusTries[me.team] ?? 0) + (hit ? 1 : -1);
+      }
+      this.emitEvent(code, "intercept:result", {
+        team: me.team,
+        userId,
+        cardId,
+        hit,
+        owner,
+      });
+      if (hit) {
+        card.revealed = true;
+        this.emotes.cardOpened(code);
+        await this.roomWordsRepo.update(card.id, { guessWord: true });
+        this.closeInterceptWindow(state);
+        if (this.remaining(state, owner) === 0) {
+          await this.endGame(state, owner, "words");
+        }
+        return;
+      }
+      if (this.interceptors(state).every((t) => state.intercepted.includes(t))) {
+        this.closeInterceptWindow(state);
+      }
     });
   }
 
@@ -1189,6 +1643,28 @@ export class GameService {
     return Object.values(state.players).filter(
       (p) => p.team === state.turnTeam && p.role === "player" && p.online,
     );
+  }
+
+  /** Broadcasts a sticker to the room, within the anti-hint limits. */
+  async sendEmote(userId: number, code: string, emote: unknown) {
+    if (!isEmoteId(emote)) {
+      throw new GameError("INVALID");
+    }
+    const state = await this.load(code);
+    const me = this.player(state, userId);
+    // a leader stays silent while their squad is guessing
+    if (
+      state.phase === "guess" &&
+      me.role === "leader" &&
+      me.team === state.turnTeam
+    ) {
+      throw new GameError("EMOTE_LEADER");
+    }
+    const denied = this.emotes.tryConsume(code, userId);
+    if (denied) {
+      throw new GameError(denied);
+    }
+    this.emitEvent(code, "emote", { userId, emote, at: Date.now() });
   }
 
   async openCard(userId: number, code: string, cardId: number) {
@@ -1202,6 +1678,9 @@ export class GameService {
       }
       if (me.team !== state.turnTeam || me.role !== "player") {
         throw new GameError("NOT_YOUR_TURN");
+      }
+      if (state.interceptOpenUntil && state.interceptOpenUntil > Date.now()) {
+        throw new GameError("INTERCEPT_WINDOW");
       }
       const card = state.cards.find((c) => c.id === cardId);
       if (!card || card.revealed) {
@@ -1221,18 +1700,32 @@ export class GameService {
       }
       state.cardVotes = {};
       state.endVotes = [];
-      card.revealed = true;
-      await this.roomWordsRepo.update(card.id, { guessWord: true });
+      const turn = state.turnTeam;
+      let kind: CardKind = card.kind;
+      // a Double agent stays closed the first time; the second opening turns it
+      const firstLook = card.kind === "double" && !card.doubleSeen;
+      if (card.kind === "double") {
+        if (firstLook) {
+          card.doubleSeen = turn;
+        } else {
+          card.claimedBy = turn;
+          kind = turn;
+        }
+      }
+      this.emotes.cardOpened(code);
+      if (!firstLook) {
+        card.revealed = true;
+        await this.roomWordsRepo.update(card.id, { guessWord: true });
+      }
       this.emitEvent(code, "card:opened", {
         cardId: card.id,
         kind: card.kind,
         userId,
         team: me.team,
+        ...(firstLook ? { doubleSeen: turn } : {}),
+        ...(card.claimedBy ? { claimedBy: card.claimedBy } : {}),
       });
 
-      const turn = state.turnTeam;
-      // cards of a team that is out of the game play as neutral ones
-      const kind = effectiveKind(card.kind, this.eliminated(state));
       const clue = state.clues[state.clues.length - 1];
       if (clue) {
         if (kind === turn) {
@@ -1240,27 +1733,47 @@ export class GameService {
         } else {
           clue.miss = true;
         }
+        if (!firstLook) clue.opened = (clue.opened ?? 0) + 1;
+        if (kind === "trap") clue.trapped = true;
       }
-      if (kind === "assassin") {
-        // only the team on turn is out; the game ends when one team is left
-        if (await this.eliminate(state, turn, card.id, userId)) {
-          state.endedBy = userId;
-          state.endedCardId = card.id;
-        }
-      } else if (kind === "neutral") {
+      if (firstLook) {
+        this.switchTurn(state);
+      } else if (kind === "trap") {
+        // a soft trap: the squad loses the turn and one found word is closed again
+        await this.springTrap(state, turn, card.id);
+        this.switchTurn(state);
+      } else if (kind === "witness") {
         this.switchTurn(state);
       } else if (kind === turn) {
         if (this.remaining(state, turn) === 0) {
           await this.endGame(state, turn, "words");
+        } else if (card.safe && clue?.guessed === 1) {
+          // a Safe as the first word guessed: the handler gives one more clue
+          this.grantExtraClue(state, turn);
+        } else if (clue?.tries !== undefined && (clue.opened ?? 0) >= clue.tries) {
+          // all tries are spent
+          this.switchTurn(state);
         } else {
           state.deadline += state.settings.timeForGuess * 1000;
         }
-      } else if (this.remaining(state, kind) === 0) {
-        await this.endGame(state, kind, "words");
+      } else if (this.remaining(state, kind as TeamColor) === 0) {
+        await this.endGame(state, kind as TeamColor, "words");
       } else {
         this.switchTurn(state);
       }
     });
+  }
+
+  /** The same squad's handler writes another clue straight away. */
+  private grantExtraClue(state: GameState, team: TeamColor) {
+    // the earlier clue is done; its bet is not judged
+    const previous = state.clues[state.clues.length - 1];
+    if (previous) previous.settled = true;
+    state.phase = "clue";
+    state.cardVotes = {};
+    state.endVotes = [];
+    state.deadline = Date.now() + state.settings.timeForBreak * 1000;
+    this.emitEvent(state.code, "turn:safe", { team });
   }
 
   async endTurn(userId: number, code: string) {
@@ -1308,7 +1821,7 @@ export class GameService {
         const present = Object.values(state.players).filter(
           (p) => p.online || p.id === userId,
         );
-        for (const team of state.teams) {
+        for (const team of this.humanTeams(state)) {
           const members = present.filter((p) => p.team === team);
           if (
             members.length < MIN_TEAM_SIZE ||
@@ -1318,6 +1831,8 @@ export class GameService {
           }
         }
       }
+      // between rounds the tournament goes on; anything else starts a new one
+      const nextRound = state.reason === "round" && !!state.tournament;
       await this.roomService.generateCards(state.roomId);
       const room = await this.roomRepo.findOne({
         where: { id: state.roomId },
@@ -1329,6 +1844,11 @@ export class GameService {
         ],
       });
       this.applyRoom(state, room, await this.loadExtra(state.roomId), true);
+      if (nextRound && state.settings.mode === "tournament") {
+        state.tournament!.round += 1;
+      } else {
+        state.tournament = undefined;
+      }
       state.phase = "lobby";
       state.turnTeam = null;
       state.firstTeam = null;
@@ -1342,6 +1862,8 @@ export class GameService {
       state.pausedLeft = null;
       state.order = [];
       state.eliminations = [];
+      state.bonusTries = {};
+      state.clueTypesLeft = {};
       state.cardVotes = {};
       state.endVotes = [];
       for (const [id, player] of Object.entries(state.players)) {
@@ -1454,10 +1976,10 @@ export class GameService {
         const order: TeamColor[] =
           request.team && state.teams.includes(request.team)
             ? [request.team]
-            : state.teams
+            : this.humanTeams(state)
                 .filter((t) => !eliminated.includes(t))
                 .sort((a, b) => agents(a) - agents(b));
-        const team = order.find((t) => agents(t) < MAX_AGENTS);
+        const team = order.find((t) => agents(t) < maxAgentsFor(state.settings.teamsCount));
         if (!team) {
           throw new GameError("TEAM_FULL");
         }
@@ -1511,7 +2033,7 @@ export class GameService {
     await this.mutate(code, (state) => {
       this.assertCreator(state, userId);
       this.assertNotInRound(state);
-      const teams = state.teams;
+      const teams = this.humanTeams(state);
       for (const player of Object.values(state.players)) {
         const idx = player.team ? teams.indexOf(player.team) : -1;
         if (idx >= 0) {
@@ -1573,7 +2095,7 @@ export class GameService {
         p.team = null;
         p.role = null;
       }
-      const teams = shuffle([...state.teams]);
+      const teams = shuffle([...this.humanTeams(state)]);
       leaders.forEach((p, i) => {
         if (i < teams.length) {
           this.seat(state, p, teams[i], "leader");
@@ -1585,7 +2107,7 @@ export class GameService {
         this.teamMembers(state, team).filter((m) => m.role === "player").length;
       for (const p of agents) {
         const open = shuffle(teams)
-          .filter((t) => count(t) < MAX_AGENTS)
+          .filter((t) => count(t) < maxAgentsFor(state.settings.teamsCount))
           .sort((a, b) => count(a) - count(b));
         if (open.length) {
           this.seat(state, p, open[0], "player");

@@ -8,6 +8,10 @@ export enum WordType {
   ANSWER = "answer",
   SKIP = "skip",
   REMOVE = "remove",
+  /** a card nobody owns until it is opened twice */
+  DOUBLE = "double",
+  /** a word of its team that grants one more clue */
+  SAFE = "safe",
 }
 
 /** Card counts a room can be created with; the client offers the same set. */

@@ -7,11 +7,13 @@ import {
   IsNumber,
   IsIn,
   IsArray,
+  IsObject,
   MinLength,
   MaxLength,
   Matches,
 } from 'class-validator';
 import { passwordRoomRegEx, WORDS_COUNTS } from '@utils/constance';
+import { GAME_MODES } from '../../services/game.rules';
 import { errorMessageValidation } from '@utils/constance/errors';
 
 export class CreateRoomDto {
@@ -22,8 +24,20 @@ export class CreateRoomDto {
 
   @IsOptional()
   @IsNumber({}, { message: errorMessageValidation.type('Teams count', 'number') })
-  @IsIn([2, 3, 4], { message: 'Teams count must be one of: 2, 3, 4' })
-  teamsCount?: 2 | 3 | 4;
+  @IsIn([1, 2, 3, 4], { message: 'Teams count must be one of: 1, 2, 3, 4' })
+  teamsCount?: 1 | 2 | 3 | 4;
+
+  @IsOptional()
+  @IsIn(GAME_MODES, { message: `Mode must be one of: ${GAME_MODES.join(', ')}` })
+  mode?: string;
+
+  @IsOptional()
+  @IsObject({ message: errorMessageValidation.type('Mode params', 'object') })
+  modeParams?: Record<string, unknown>;
+
+  @IsOptional()
+  @IsObject({ message: errorMessageValidation.type('Mechanics', 'object') })
+  mechanics?: Record<string, boolean>;
 
   @IsNotEmpty({ message: errorMessageValidation.empty('Creator') })
   @IsNumber({}, { message: errorMessageValidation.type('Creator', 'number') })

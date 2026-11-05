@@ -39,6 +39,10 @@ export class RoomWordsEntity {
   @Column({ type: "boolean" })
   guessWord: boolean;
 
+  /** Cipher cards are shown in this language until they are opened. */
+  @Column({ type: "integer", nullable: true })
+  cipherLang?: number | null;
+
   @CreateDateColumn({ type: "timestamp", default: () => "CURRENT_TIMESTAMP" })
   createdAt: Date;
 }
