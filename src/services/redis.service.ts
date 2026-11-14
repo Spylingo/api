@@ -22,6 +22,11 @@ export class RedisService {
     this.redis.on("error", (err) => this.logger.error("Redis Error", err));
   }
 
+  /** Round trip to the server, used by the health probe. */
+  async ping(): Promise<string> {
+    return this.redis.ping();
+  }
+
   async set(key: string, value: any, ttlSeconds?: number) {
     const data = JSON.stringify(value);
     if (ttlSeconds) {

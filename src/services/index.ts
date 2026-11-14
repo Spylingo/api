@@ -39,3 +39,4 @@ export * from "./google-auth.service";
 export * from "./mail-inbox.service";
 export * from "./mail-reply.service";
 export * from "./mail-campaign.service";
+export * from "./health.service";

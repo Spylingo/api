@@ -9,6 +9,7 @@
 - Socket.IO: единый шлюз `services/socket.gateway.ts`
 - JWT + серверная сессия в httpOnly-cookie, есть гостевой вход
 - Swagger: `http://localhost:4000/docs`
+- Статус: `GET http://localhost:4000/health` (публичный; 200, если отвечают Postgres и Redis, иначе 503)
 
 ## Запуск
 

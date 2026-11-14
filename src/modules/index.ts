@@ -22,3 +22,4 @@ export * from "./admin-auth.module";
 export * from "./academy.module";
 export * from "./economy.module";
 export * from "./mail-inbox.module";
+export * from "./health.module";

@@ -26,3 +26,4 @@ export * from "./companies.controller";
 export * from "./school.controller";
 export * from "./webhooks.controller";
 export * from "./admin-mail.controller";
+export * from "./health.controller";

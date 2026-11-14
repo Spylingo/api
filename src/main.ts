@@ -166,6 +166,12 @@ async function bootstrap() {
   const httpLogger = new Logger("HTTP");
 
   app.use((req: Request, res: Response, next: NextFunction) => {
+    // Monitors poll the probe every few seconds; keep it out of the log.
+    if (req.path === "/health") {
+      next();
+      return;
+    }
+
     const start = Date.now();
 
     res.on("finish", () => {
