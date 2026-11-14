@@ -33,6 +33,8 @@ export interface PlayerState {
   online: boolean;
   ready: boolean;
   joinedAt: number;
+  /** shown next to the nick: Agent rank and the supporter badge (set when joining) */
+  badges?: { rank: string; supporter: boolean };
 }
 
 export interface CardState {
@@ -137,6 +139,12 @@ export interface CoopState {
 
 export interface GameState {
   code: string;
+  /** Academy class of a lesson room (no stickers, only the class joins, hidden from the catalog) */
+  classId?: number | null;
+  /** Company the room was created for: its finished games feed the company statistics */
+  companyId?: number | null;
+  /** identifies the running game (progress events are keyed by it); set when it begins */
+  gameKey?: string;
   roomId: number;
   creatorId: number;
   phase: Phase;
@@ -213,6 +221,8 @@ export interface RoomView {
   coop?: CoopState | null;
   /** the bot squad of the Solo handler mode */
   shadowTeam?: TeamColor | null;
+  /** an Academy lesson room: cosmetics are always the standard ones */
+  classRoom?: boolean;
   /** the interception window of the current clue, `null` when closed */
   intercept?: { until: number; tried: TeamColor[] } | null;
   /** partial ciphers left for the viewer's squad */

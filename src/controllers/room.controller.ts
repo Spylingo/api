@@ -1,5 +1,6 @@
 import {
   Controller,
+  ForbiddenException,
   Get,
   Post,
   Body,
@@ -8,18 +9,36 @@ import {
   Query,
 } from "@nestjs/common";
 
-import { RoomService } from "@services";
-import { Auth } from "@middleware";
+import { CompanyService, RoomService, WordSetService } from "@services";
+import { AuthPayload } from "@utils/auth";
+import { AuthUser } from "@utils/decorators";
+import { Auth, AdminAuth } from "@middleware";
 import { CreateRoomDto, FindAllRoomDto } from "@dto/room";
 import { DefaultIdDto } from "@utils/class/defaultId.dto";
 
 @Controller("room")
 export class RoomController {
-  constructor(private readonly roomService: RoomService) {}
+  constructor(
+    private readonly roomService: RoomService,
+    private readonly wordSets: WordSetService,
+    private readonly companies: CompanyService,
+  ) {}
 
   @Auth(0)
   @Post()
-  create(@Body() createRoomDto: CreateRoomDto) {
+  async create(@AuthUser() a: AuthPayload, @Body() createRoomDto: CreateRoomDto) {
+    if (createRoomDto.wordSetId) {
+      // a word set of the player (own or bought) is played through its hidden category
+      if (createRoomDto.creator !== a.sub.id) throw new ForbiddenException();
+      const mat = await this.wordSets.forRoom(a.sub.id, createRoomDto.wordSetId);
+      createRoomDto.categoryWords = mat.category;
+      createRoomDto.languageWords = mat.wordLang;
+      if (createRoomDto.translationCard) createRoomDto.translationWords = mat.transLang;
+    }
+    if (createRoomDto.companyId) {
+      if (createRoomDto.creator !== a.sub.id) throw new ForbiddenException();
+      if (!(await this.companies.isMember(createRoomDto.companyId, a.sub.id))) throw new ForbiddenException();
+    }
     return this.roomService.create(createRoomDto);
   }
 
@@ -29,7 +48,7 @@ export class RoomController {
     return this.roomService.getCreateParams();
   }
 
-  @Auth(10)
+  @AdminAuth(10)
   @Get()
   findAll(@Query() params: FindAllRoomDto) {
     return this.roomService.findAll(params);

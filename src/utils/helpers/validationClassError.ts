@@ -27,6 +27,14 @@ export class ValidationFilter implements ExceptionFilter {
         }
 
         const res = exception.getResponse() as any;
+        // errors with a machine-readable `code` (admin sign-in: LOCKED, NO_ACCESS, …) keep their details
+        if (typeof res?.code === "string" && typeof res?.message === "string") {
+          return response.status(exception.getStatus()).json({
+            ...res,
+            statusCode: exception.getStatus(),
+            message: translateError(res.message, lang),
+          });
+        }
         // extra payload for the client (e.g. free usernames on a 409)
         if (Array.isArray(res?.suggestions) && typeof res?.message === "string") {
           return response.status(exception.getStatus()).json({

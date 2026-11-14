@@ -8,7 +8,7 @@ import {
 } from "@nestjs/common";
 
 import { TeamService } from "@services";
-import { Auth } from "@middleware";
+import { AdminAuth } from "@middleware";
 import { FindAllTeamDto } from "@dto/team";
 import { DefaultIdDto } from "@utils/class/defaultId.dto";
 
@@ -16,19 +16,19 @@ import { DefaultIdDto } from "@utils/class/defaultId.dto";
 export class TeamController {
   constructor(private readonly teamService: TeamService) {}
 
-  @Auth(10)
+  @AdminAuth(10)
   @Get()
   findAll(@Query() params: FindAllTeamDto) {
     return this.teamService.findAll(params);
   }
 
-  @Auth(10)
+  @AdminAuth(10)
   @Get(":id")
   findOne(@Param("id") id: string) {
     return this.teamService.findOne(+id);
   }
 
-  @Auth(10)
+  @AdminAuth(10)
   @Delete()
   remove(@Body() body: DefaultIdDto) {
     return this.teamService.remove(body);

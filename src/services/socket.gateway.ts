@@ -21,7 +21,7 @@ type Ack = { ok: true; [key: string]: unknown } | { ok: false; error: string };
 
 @WebSocketGateway({
   cors: {
-    origin: (process.env.CLIENT_URL || "http://localhost:3000,http://localhost:5173")
+    origin: (process.env.CLIENT_URL || "http://localhost:3000,http://localhost:3001,http://localhost:5173")
       .split(",")
       .map((o) => o.trim()),
     credentials: true,

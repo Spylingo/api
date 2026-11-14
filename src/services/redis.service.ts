@@ -3,7 +3,7 @@ import CreateClient from "ioredis";
 
 // This Redis instance can be shared with other projects, so every key of
 // this app lives under its own prefix.
-const PREFIX = "codenames:";
+const PREFIX = "spylingo:";
 
 @Injectable()
 export class RedisService {
@@ -15,6 +15,7 @@ export class RedisService {
     this.redis = new CreateClient({
       host: process.env.REDIS_HOST || "localhost",
       port: Number(process.env.REDIS_PORT) || 6379,
+      password: process.env.REDIS_PASSWORD || undefined,
       keyPrefix: PREFIX,
     });
 
@@ -59,6 +60,24 @@ export class RedisService {
     }
     const data = await this.redis.mget(...keys);
     return data.map((item: string | null) => (item ? JSON.parse(item) : null));
+  }
+
+  /** Increments a counter; the TTL starts with the first increment. Returns the new value. */
+  async incr(key: string, ttlSeconds: number): Promise<number> {
+    const value = await this.redis.incr(key);
+    if (value === 1) {
+      await this.redis.expire(key, ttlSeconds);
+    }
+    return value;
+  }
+
+  /** Seconds left before the key expires (-2 = no key, -1 = no TTL). */
+  async ttl(key: string): Promise<number> {
+    return this.redis.ttl(key);
+  }
+
+  async expire(key: string, ttlSeconds: number) {
+    await this.redis.expire(key, ttlSeconds);
   }
 
   async exists(key: string): Promise<boolean> {

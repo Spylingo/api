@@ -18,3 +18,7 @@ export * from "./block.module";
 export * from "./socket.module";
 export * from "./redis.module";
 export * from "./stats.module";
+export * from "./admin-auth.module";
+export * from "./academy.module";
+export * from "./economy.module";
+export * from "./mail-inbox.module";

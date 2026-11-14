@@ -9,7 +9,7 @@ import {
 
 import { RequestFriendService } from "@services";
 import { DefaultIdDto } from "@utils/class";
-import { Auth } from "@middleware";
+import { Auth, AdminAuth } from "@middleware";
 import { FindAllRoomWordDto } from "@dto/room-words";
 import { AuthUser } from "@utils/decorators";
 import { AuthPayload } from "@utils/auth";
@@ -23,19 +23,19 @@ import {
 export class RequestFriendController {
   constructor(private readonly requestFriendService: RequestFriendService) {}
 
-  @Auth(10)
+  @AdminAuth(10)
   @Post()
   create(@Body() body: CreateRequestFriendDto) {
     return this.requestFriendService.create(body);
   }
 
-  @Auth(10)
+  @AdminAuth(10)
   @Get()
   findAll(@Query() params: FindAllRequestFriends) {
     return this.requestFriendService.findAll(params);
   }
 
-  @Auth(10)
+  @AdminAuth(10)
   @Delete()
   remove(@Body() body: DefaultIdDto) {
     return this.requestFriendService.remove(body);

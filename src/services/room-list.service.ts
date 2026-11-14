@@ -50,7 +50,7 @@ export class RoomListService {
     const keys = await this.redis.scanKeys("game:*");
     const states = (await this.redis.getMany<GameState>(keys)).filter(
       (state): state is GameState =>
-        !!state && state.phase === "lobby" && !!state.players[state.creatorId],
+        !!state && state.phase === "lobby" && !state.classId && !!state.players[state.creatorId],
     );
 
     // a room only counts while its row still exists; it also gives the age

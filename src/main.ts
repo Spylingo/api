@@ -11,6 +11,8 @@ import * as session from "express-session";
 import * as cookieParser from "cookie-parser";
 import { RedisStore } from "connect-redis";
 import { createClient } from "redis";
+import type { NestExpressApplication } from "@nestjs/platform-express";
+import type { NextFunction, Request, Response } from "express";
 
 import { ValidationFilter } from "@utils/helpers";
 import { REFRESH_TTL_SECONDS } from "@utils/auth";
@@ -45,21 +47,38 @@ import { RedisModule } from "modules/redis.module";
 class Main {}
 
 export const clientOrigins = () =>
-  (process.env.CLIENT_URL || "http://localhost:3000,http://localhost:5173")
+  (process.env.CLIENT_URL || "http://localhost:3000,http://localhost:3001,http://localhost:5173")
     .split(",")
     .map((o) => o.trim());
 
 async function bootstrap() {
-  const app = await NestFactory.create(Main, {
+  const app = await NestFactory.create<NestExpressApplication>(Main, {
+    // payment webhooks are signed over the raw body
+    rawBody: true,
     // cookies are only sent cross-origin to an explicit origin, never "*"
     cors: { origin: clientOrigins(), credentials: true },
   });
+  // Replies with attachments (up to 10 MB as base64) are the only big JSON bodies: parse up to 15 MB,
+  // but everywhere else keep the old 100 kb ceiling.
+  app.useBodyParser("json", { limit: "15mb" });
+  app.use((req: Request, res: Response, next: NextFunction) => {
+    const size = Number(req.headers["content-length"] ?? 0);
+    if (size > 100 * 1024 && !req.path.startsWith("/admin/mail/")) {
+      res.status(413).json({ statusCode: 413, message: "Payload too large" });
+      return;
+    }
+    next();
+  });
+  // behind a proxy the client address comes from X-Forwarded-For (per-IP limits and lockouts need it);
+  // set TRUST_PROXY to the number of proxies in front of the API
+  if (process.env.TRUST_PROXY) app.set("trust proxy", Number(process.env.TRUST_PROXY) || process.env.TRUST_PROXY);
   // connect-redis speaks the node-redis API, not ioredis
   const sessionRedis = createClient({
     socket: {
       host: process.env.REDIS_HOST || "localhost",
       port: Number(process.env.REDIS_PORT) || 6379,
     },
+    password: process.env.REDIS_PASSWORD || undefined,
   });
   sessionRedis.on("error", (e) => console.error("Session redis: ", e));
   await sessionRedis.connect();
@@ -73,7 +92,7 @@ async function bootstrap() {
       rolling: true,
       store: new RedisStore({
         client: sessionRedis,
-        prefix: "codenames:sess:",
+        prefix: "spylingo:sess:",
         ttl: REFRESH_TTL_SECONDS,
       }),
       cookie: {
@@ -96,7 +115,7 @@ async function bootstrap() {
     next();
   });
   const swaggerConfig = new DocumentBuilder()
-    .setTitle("Codenames API")
+    .setTitle("Spylingo API")
     .setVersion("1.0")
     .addCookieAuth("access_token")
     .build();

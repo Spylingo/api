@@ -1,4 +1,4 @@
-import { Injectable, Logger } from "@nestjs/common";
+import { Injectable, Logger, Optional } from "@nestjs/common";
 import { InjectRepository } from "@nestjs/typeorm";
 import { Repository } from "typeorm";
 import { Server } from "socket.io";
@@ -15,6 +15,7 @@ import { SocialService } from "./social.service";
 import { EmoteLimiter, isEmoteId } from "./emotes";
 import {
   CardState,
+  Clue,
   EndReason,
   GameError,
   CardKind,
@@ -26,6 +27,13 @@ import {
   SettingChange,
   TeamColor,
 } from "./game.types";
+import { gameEndRecords, gameKeyOf, guessersOf, missedWords, newbieRecords } from "./progress.hooks";
+import { ProgressService } from "./progress.service";
+import { EconomyService } from "./economy.service";
+import { rankFor } from "./progress.rules";
+import { AcademyReportService } from "./academy-report.service";
+import { CompanyService } from "./company.service";
+import type { ProgressEvent } from "./progress.rules";
 import {
   aliveTeams,
   betDelta,
@@ -85,7 +93,24 @@ export class GameService {
     private readonly roomWordsRepo: Repository<RoomWordsEntity>,
     @InjectRepository(UserEntity)
     private readonly userRepo: Repository<UserEntity>,
+    @Optional() private readonly progress?: ProgressService,
+    @Optional() private readonly academyReports?: AcademyReportService,
+    @Optional() private readonly company?: CompanyService,
+    @Optional() private readonly economy?: EconomyService,
   ) {}
+
+  /** Rank and supporter badge of a player; never blocks joining. */
+  private async badgesOf(userId: number): Promise<PlayerState["badges"]> {
+    try {
+      const [xp, supporter] = await Promise.all([
+        this.progress?.totalXp(userId) ?? 0,
+        this.economy?.isSupporter(userId) ?? false,
+      ]);
+      return { rank: rankFor(xp).id, supporter };
+    } catch {
+      return undefined;
+    }
+  }
 
   bindServer(server: Server) {
     this.server = server;
@@ -243,7 +268,7 @@ export class GameService {
     const [row] = await this.roomRepo.query(
       `SELECT r.creator, r.status, r."categoryWords" AS category,
               r."countWords" AS count, r."teamsCount" AS teams,
-              r.mode, r."modeParams" AS "modeParams", r.mechanics
+              r.mode, r."modeParams" AS "modeParams", r.mechanics, r."classId" AS "classId", r."companyId" AS "companyId"
          FROM room_entity r
         WHERE r.id = $1`,
       [roomId],
@@ -277,6 +302,8 @@ export class GameService {
       mode: (row.mode ?? "classic") as RoomSettings["mode"],
       modeParams: (row.modeParams ?? {}) as Record<string, unknown>,
       mechanics: normalizeMechanics(row.mechanics),
+      classId: row.classId === null || row.classId === undefined ? null : Number(row.classId),
+      companyId: row.companyId === null || row.companyId === undefined ? null : Number(row.companyId),
     };
   }
 
@@ -310,6 +337,8 @@ export class GameService {
     const roomTeams = [...(r.teams ?? [])].sort(
       (a: any, b: any) => a.id - b.id,
     );
+    state.classId = extra.classId;
+    state.companyId = extra.companyId;
     state.teams = roomTeams.map((team: any) => team.color as TeamColor);
     if (!withCards) {
       return;
@@ -483,6 +512,7 @@ export class GameService {
       tournament: state.tournament ?? null,
       coop: state.coop ?? null,
       shadowTeam: this.shadowTeam(state),
+      classRoom: !!state.classId,
       intercept:
         state.interceptOpenUntil && state.interceptOpenUntil > Date.now()
           ? { until: state.interceptOpenUntil, tried: state.intercepted ?? [] }
@@ -655,6 +685,11 @@ export class GameService {
         state.bonusTries[clue.team] = (state.bonusTries[clue.team] ?? 0) + delta;
       }
       this.emitEvent(state.code, "bet:settled", { team: clue.team, delta });
+      if (delta > 0) {
+        void this.progress?.record(clue.userId, "bet_hit", {
+          eventKey: `${gameKeyOf(state)}:bet${state.clues.length}`,
+        });
+      }
     }
   }
 
@@ -818,6 +853,69 @@ export class GameService {
         );
       }
     }
+    this.recordGameProgress(state);
+  }
+
+  /** XP, missions and achievements for a finished game; never blocks or fails the game. */
+  private recordGameProgress(state: GameState) {
+    // a lesson game also goes to the class report
+    void this.academyReports?.recordGame(state);
+    void this.company?.recordGame(state);
+    if (!this.progress) return;
+    for (const r of gameEndRecords(state)) {
+      void this.progress.record(r.userId, r.event, { eventKey: r.eventKey });
+    }
+    for (const r of newbieRecords(state)) {
+      void this.progress.record(r.userId, r.event, { eventKey: r.eventKey });
+    }
+    if (state.reason === "abandoned" || state.reason === "round") return;
+    void this.recordFriendGames(state);
+    const key = gameKeyOf(state);
+    for (const team of this.humanTeams(state)) {
+      const missed = missedWords(state, team);
+      for (const p of Object.values(state.players).filter((x) => x.team === team)) {
+        void this.progress.recordMissed(p.id, state.settings.languageWords.id, missed, key);
+      }
+    }
+  }
+
+  /** "Life of the party": a finished game counts for everyone who sat with at least one of their friends. */
+  private async recordFriendGames(state: GameState) {
+    try {
+      const people = Object.values(state.players).filter((p) => p.team);
+      const key = gameKeyOf(state);
+      for (const p of people) {
+        const friends = new Set(await this.social.friendIds(p.id));
+        if (people.some((o) => o.id !== p.id && friends.has(o.id))) {
+          void this.progress?.record(p.id, "game_with_friend", { eventKey: `${key}:friend` });
+        }
+      }
+    } catch {
+      // progress never blocks a game
+    }
+  }
+
+  /** A word of the squad on turn was opened: the guessers earn XP and achievement counters. */
+  private recordWordGuessed(state: GameState, team: TeamColor, card: CardState, clue?: Clue) {
+    if (!this.progress) return;
+    const key = gameKeyOf(state);
+    const late = state.deadline !== null && state.deadline - Date.now() <= 2000;
+    for (const p of guessersOf(state, team)) {
+      const at = (event: ProgressEvent, tag: string) =>
+        void this.progress!.record(p.id, event, { eventKey: `${key}:${tag}${card.id}` });
+      void this.progress.record(p.id, "word_guessed", {
+        eventKey: `${key}:w${card.id}`,
+        languageId: state.settings.languageWords.id,
+      });
+      if (card.safe) at("safe_opened", "safe");
+      if (card.kind === "double") at("double_turned", "dbl");
+      if (late) at("last_second_guess", "late");
+    }
+    if (clue?.guessed === 4) {
+      void this.progress.record(clue.userId, "snipe4", {
+        eventKey: `${key}:snipe${state.clues.length}`,
+      });
+    }
   }
 
   /**
@@ -905,6 +1003,25 @@ export class GameService {
 
   // ------------------------------------------------------------- membership
 
+  /**
+   * Lesson rooms are for the class only (and its teacher); a student plays nowhere else.
+   * Students are hidden guest users, so a room outside the class is refused for them too.
+   */
+  private async assertClassAccess(userId: number, state: GameState) {
+    const rows: { classId: number }[] = await this.roomRepo.query(
+      `SELECT "classId" FROM academy_student_entity WHERE "userId" = $1`,
+      [userId],
+    );
+    const studentOf = rows.map((r) => Number(r.classId));
+    if (state.classId) {
+      if (userId !== state.creatorId && !studentOf.includes(state.classId)) {
+        throw new GameError("NOT_IN_CLASS");
+      }
+    } else if (studentOf.length) {
+      throw new GameError("NOT_IN_CLASS");
+    }
+  }
+
   async join(user: SessionUser, code: string, password?: string) {
     return this.withRoom(code, async () => {
       const state = await this.load(code);
@@ -914,6 +1031,7 @@ export class GameService {
       const existing = state.players[user.id];
       let invitedBy: number | null = null;
       if (!existing) {
+        await this.assertClassAccess(user.id, state);
         // nobody in the room may have blocked this user, or been blocked by them
         for (const other of Object.values(state.players)) {
           if (await this.social.isBlockedBetween(user.id, other.id)) {
@@ -943,10 +1061,12 @@ export class GameService {
       clearTimeout(this.leaveTimers.get(`${code}:${user.id}`));
       this.leaveTimers.delete(`${code}:${user.id}`);
 
+      const badges = await this.badgesOf(user.id);
       state.players[user.id] = existing
-        ? { ...existing, ...user, online: true }
+        ? { ...existing, ...user, online: true, badges: badges ?? existing.badges }
         : {
             ...user,
+            badges,
             team: null,
             role: null,
             online: true,
@@ -1394,6 +1514,9 @@ export class GameService {
       }
       this.assertCanBegin(state);
       await this.begin(state, code);
+      void this.progress?.record(state.creatorId, "game_created", {
+        eventKey: gameKeyOf(state),
+      });
     });
   }
 
@@ -1412,6 +1535,7 @@ export class GameService {
 
   /** Turns a prepared lobby into a running game. */
   private async begin(state: GameState, code: string) {
+    state.gameKey = `${state.roomId}:${Date.now()}`;
     // classic rules: the side with one card more begins
     // against the Shadow the people always begin
     const candidates = this.humanTeams(state);
@@ -1534,6 +1658,11 @@ export class GameService {
         ...(triesOn ? { tries: clueTries(cards, bonus) } : {}),
         opened: 0,
       });
+      if (kind === "rhyme") {
+        void this.progress?.record(userId, "clue_rhyme", {
+          eventKey: `${gameKeyOf(state)}:rhyme${state.clues.length}`,
+        });
+      }
       state.phase = "guess";
       state.cardVotes = {};
       state.endVotes = [];
@@ -1623,6 +1752,9 @@ export class GameService {
         owner,
       });
       if (hit) {
+        void this.progress?.record(userId, "intercept_hit", {
+          eventKey: `${gameKeyOf(state)}:ic${cardId}`,
+        });
         card.revealed = true;
         this.emotes.cardOpened(code);
         await this.roomWordsRepo.update(card.id, { guessWord: true });
@@ -1652,6 +1784,10 @@ export class GameService {
     }
     const state = await this.load(code);
     const me = this.player(state, userId);
+    // lesson rooms have no stickers (students never see each other's)
+    if (state.classId) {
+      throw new GameError("EMOTES_OFF");
+    }
     // a leader stays silent while their squad is guessing
     if (
       state.phase === "guess" &&
@@ -1736,6 +1872,7 @@ export class GameService {
         if (!firstLook) clue.opened = (clue.opened ?? 0) + 1;
         if (kind === "trap") clue.trapped = true;
       }
+      if (!firstLook && kind === turn) this.recordWordGuessed(state, turn, card, clue);
       if (firstLook) {
         this.switchTurn(state);
       } else if (kind === "trap") {

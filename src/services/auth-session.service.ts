@@ -5,6 +5,8 @@ import { Repository } from "typeorm";
 import type { CookieOptions, Request, Response } from "express";
 
 import { UserEntity } from "@entities";
+import { RedisService } from "./redis.service";
+import { canPlay } from "./account.rules";
 import {
   ACCESS_COOKIE,
   ACCESS_TTL_SECONDS,
@@ -29,7 +31,34 @@ export class AuthSessionService {
     private readonly jwtService: JwtService,
     @InjectRepository(UserEntity)
     private readonly userRepository: Repository<UserEntity>,
+    private readonly redis: RedisService,
   ) {}
+
+  /**
+   * Ends every other login of the user (the session of `keepSessionId` stays).
+   * Sessions are Redis keys `sess:<sid>` that hold the refresh token, whose `sub` is the user id.
+   */
+  async destroyOthers(userId: number, keepSessionId?: string): Promise<number> {
+    let destroyed = 0;
+    for (const key of await this.redis.scanKeys("sess:*")) {
+      if (keepSessionId && key === `sess:${keepSessionId}`) continue;
+      const data = await this.redis.get<{ refreshToken?: string }>(key);
+      if (!data?.refreshToken) continue;
+      let sub: number;
+      try {
+        sub = Number(
+          this.jwtService.verify(data.refreshToken, { secret: process.env.PRIVATE_KEY }).sub,
+        );
+      } catch {
+        continue;
+      }
+      if (sub === userId) {
+        await this.redis.delete(key);
+        destroyed++;
+      }
+    }
+    return destroyed;
+  }
 
   signAccess(user: UserEntity): string {
     const payload: AuthPayload = {
@@ -102,7 +131,8 @@ export class AuthSessionService {
     }
 
     const user = await this.userRepository.findOne({ where: { id } });
-    if (!user) {
+    if (!user || !canPlay(user)) {
+      // gone, or (an old login) without a confirmed mailbox: back to sign-in, which leads to verify / migrate
       await this.logout(req, res);
       return null;
     }

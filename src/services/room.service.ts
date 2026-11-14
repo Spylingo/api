@@ -1,7 +1,9 @@
-import { HttpException, HttpStatus, Injectable } from "@nestjs/common";
+import { HttpException, HttpStatus, Injectable, Optional } from "@nestjs/common";
 import { InjectRepository } from "@nestjs/typeorm";
-import { Repository } from "typeorm";
+import { IsNull, Repository } from "typeorm";
 
+import { FREE_MAX_TEAMS } from "./economy.rules";
+import { SubscriptionService } from "./subscription.service";
 import { typeHttpResponse } from "@utils/types";
 import {
   CategoryWordEntity,
@@ -68,7 +70,24 @@ export class RoomService {
     private readonly words: Repository<WordsEntity>,
     @InjectRepository(RoomWordsEntity)
     private readonly roomWords: Repository<RoomWordsEntity>,
+    @Optional() private readonly subscriptions?: SubscriptionService,
   ) {}
+
+  /** Rooms with more than two squads (up to 24 players) are an Agency+ perk. */
+  private async requirePlusForTeams(userId: number | undefined, teams: number) {
+    if (teams <= FREE_MAX_TEAMS) return;
+    await this.requirePlus(userId);
+  }
+
+  private async requirePlus(userId: number | undefined) {
+    if (!this.subscriptions) return;
+    if (!userId || !(await this.subscriptions.isPlus(userId))) {
+      throw new HttpException(
+        { message: "PLUS_REQUIRED", code: "PLUS_REQUIRED" },
+        HttpStatus.FORBIDDEN,
+      );
+    }
+  }
 
   async getCreateParams(): Promise<
     typeHttpResponse<{
@@ -77,6 +96,7 @@ export class RoomService {
   > {
     try {
       const categories = await this.categoryWord.find({
+        where: { academyListId: IsNull(), wordSetId: IsNull() },
         relations: ["word", "word.languages"],
       });
 
@@ -174,6 +194,7 @@ export class RoomService {
           HttpStatus.BAD_REQUEST,
         );
       }
+      await this.requirePlusForTeams(createRoomDto.creator, teamsCount);
       room.teamsCount = teamsCount;
 
       // only these modes are playable until the others ship
@@ -184,6 +205,8 @@ export class RoomService {
           HttpStatus.BAD_REQUEST,
         );
       }
+      // tournaments are an Agency+ perk
+      if (mode === "tournament") await this.requirePlus(createRoomDto.creator);
       room.mode = mode;
       room.modeParams = cleanModeParams(mode, createRoomDto.modeParams);
       room.mechanics = normalizeMechanics(
@@ -224,6 +247,7 @@ export class RoomService {
       }
 
       room.status = RoomStatus.START;
+      room.companyId = createRoomDto.companyId ?? null;
 
       if (createRoomDto.closeRoom) {
         room.closeRoom = createRoomDto.closeRoom;
@@ -447,7 +471,7 @@ export class RoomService {
   ): Promise<boolean> {
     const room: any = await this.room.findOne({
       where: { id: roomId },
-      loadRelationIds: { relations: ["categoryWords"] },
+      loadRelationIds: { relations: ["categoryWords", "creator"] },
     });
     if (!room) {
       throw new HttpException(
@@ -491,6 +515,9 @@ export class RoomService {
       ) {
         settings.teamsCount = 2;
       }
+      if (mode === "tournament" && room.mode !== "tournament") {
+        await this.requirePlus(Number(room.creator));
+      }
       room.mode = mode;
       room.modeParams = cleanModeParams(
         mode,
@@ -524,6 +551,7 @@ export class RoomService {
         throw bad("teams count");
       }
       if (settings.teamsCount !== currentTeams) {
+        await this.requirePlusForTeams(Number(room.creator), settings.teamsCount);
         room.teamsCount = settings.teamsCount;
         regenerate = true;
       }

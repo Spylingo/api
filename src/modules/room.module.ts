@@ -13,6 +13,7 @@ import {
 import { RoomController } from "@controllers";
 import { RoomService } from "@services";
 import { RedisModule } from "modules/redis.module";
+import { EconomyModule } from "modules/economy.module";
 
 @Module({
   imports: [
@@ -26,6 +27,7 @@ import { RedisModule } from "modules/redis.module";
       RoomWordsEntity,
     ]),
     RedisModule,
+    EconomyModule,
   ],
   controllers: [RoomController],
   providers: [RoomService],

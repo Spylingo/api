@@ -10,7 +10,7 @@ import {
 } from "@nestjs/common";
 
 import { LanguagesService } from "@services";
-import { Auth } from "@middleware";
+import { AdminAuth } from "@middleware";
 import {
   CreateLanguageDto,
   UpdateLanguageDto,
@@ -22,13 +22,13 @@ import { DefaultIdDto } from "@utils/class/defaultId.dto";
 export class LanguagesController {
   constructor(private readonly languagesService: LanguagesService) {}
 
-  @Auth(10)
+  @AdminAuth(10)
   @Post()
   create(@Body() createLanguageDto: CreateLanguageDto) {
     return this.languagesService.create(createLanguageDto);
   }
 
-  @Auth(10)
+  @AdminAuth(10)
   @Get()
   findAll(@Query() params: FindAllLanguagesDto) {
     return this.languagesService.findAll(params);
@@ -39,19 +39,19 @@ export class LanguagesController {
     return this.languagesService.findAble();
   }
 
-  @Auth(10)
+  @AdminAuth(10)
   @Get(":id")
   findOne(@Param("id") id: string) {
     return this.languagesService.findOne(+id);
   }
 
-  @Auth(10)
+  @AdminAuth(10)
   @Patch()
   update(@Body() updateLanguageDto: UpdateLanguageDto) {
     return this.languagesService.update(updateLanguageDto);
   }
 
-  @Auth(10)
+  @AdminAuth(10)
   @Delete()
   remove(@Body() body: DefaultIdDto) {
     return this.languagesService.remove(body);

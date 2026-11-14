@@ -12,3 +12,12 @@ declare module "express-session" {
     refreshToken?: string;
   }
 }
+
+export const ADMIN_COOKIE = "admin_session";
+export const ADMIN_IDLE_SECONDS = 30 * 60;
+export const ADMIN_ABSOLUTE_SECONDS = 12 * 60 * 60;
+export const ADMIN_TRUST_SECONDS = 12 * 60 * 60;
+export const ADMIN_TRUST_COOKIE = "admin_trust";
+export const ADMIN_MAX_ATTEMPTS = 5;
+export const ADMIN_LOCK_SECONDS = 15 * 60;
+export * from "./totp";

@@ -23,7 +23,7 @@ export const errorMessageValidation = {
   guestName:
     "Nickname must be from 3 to 16 characters: letters, numbers, dashes or underscores",
   usernameUser:
-    "Username must be from 3 to 20 characters and contain only english letters and one number",
+    "Username must be from 3 to 20 characters and contain only english letters (digits are optional)",
   oldPasswordUser:
     "Old password must be from 6 to 20 characters and contain one uppercase letter, one lowercase letter and one number",
   passwordRoom:

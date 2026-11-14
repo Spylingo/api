@@ -1,3 +1,4 @@
+import { isValidNickname, normalizeEmail } from "./account.rules";
 import { HttpException, HttpStatus, Injectable } from "@nestjs/common";
 import { InjectRepository } from "@nestjs/typeorm";
 import { Repository } from "typeorm";
@@ -12,7 +13,7 @@ import {
   UserEntity,
 } from "@entities";
 import {
-  CreateUserDto,
+  RegisterDto,
   LoginDto,
   UpdateUserDto,
   FindSearchUserDto,
@@ -41,7 +42,7 @@ export class AuthService {
   ) {}
 
   async registration(
-    dto: CreateUserDto,
+    dto: RegisterDto,
   ): Promise<typeHttpResponse<{ user: UserEntity }>> {
     try {
       const findUser = await this.userRepository.findOne({
@@ -72,6 +73,7 @@ export class AuthService {
       newUser.username = dto.username;
       newUser.color = dto.color;
       newUser.dateRecover = dto.dateRecover;
+      newUser.adultConfirmedAt = new Date();
       newUser.password = await hash(dto.password, 10);
 
       const data = await this.userRepository.save(newUser);
@@ -163,7 +165,7 @@ export class AuthService {
       const candidate = `${username.slice(0, 17)}${randomInt(10, 1000)}`;
       if (
         !suggestions.includes(candidate) &&
-        !(await this.userRepository.findOne({ where: { username: candidate } }))
+        !(await this.findByNickname(candidate))
       ) {
         suggestions.push(candidate);
       }
@@ -171,12 +173,35 @@ export class AuthService {
     return suggestions;
   }
 
+  /** Case-insensitive lookup (nicknames are unique ignoring case). */
+  private findByNickname(nickname: string): Promise<UserEntity | null> {
+    return this.userRepository
+      .createQueryBuilder("U")
+      .where("lower(U.username) = lower(:nickname)", { nickname })
+      .getOne();
+  }
+
+  /** Public availability check for the registration form. */
+  async nicknameAvailable(
+    nickname: string,
+  ): Promise<typeHttpResponse<{ free: boolean; valid: boolean; suggestions: string[] }>> {
+    const valid = isValidNickname(nickname);
+    if (!valid) {
+      return { statusCode: HttpStatus.OK, data: { free: false, valid, suggestions: [] } };
+    }
+    const free = !(await this.findByNickname(nickname));
+    return {
+      statusCode: HttpStatus.OK,
+      data: { free, valid, suggestions: free ? [] : await this.suggestUsernames(nickname) },
+    };
+  }
+
   /** Whether a username is free (the caller's own name counts as free); if not, alternatives. */
   async usernameFree(
     id: number,
     username: string,
   ): Promise<typeHttpResponse<{ free: boolean; suggestions: string[] }>> {
-    const found = await this.userRepository.findOne({ where: { username } });
+    const found = await this.findByNickname(username);
     const free = !found || found.id === id;
     return {
       statusCode: HttpStatus.OK,
@@ -187,6 +212,17 @@ export class AuthService {
     };
   }
 
+  /** Records the 18+ confirmation (idempotent: the first date is kept). */
+  async confirmAdult(id: number): Promise<typeHttpResponse<{ adultConfirmedAt: Date }>> {
+    const user = await this.userRepository.findOne({ where: { id } });
+    if (!user) throw new HttpException(errorMessageValidation.isNotFound("user"), HttpStatus.NOT_FOUND);
+    if (!user.adultConfirmedAt) {
+      user.adultConfirmedAt = new Date();
+      await this.userRepository.save(user);
+    }
+    return { statusCode: HttpStatus.OK, data: { adultConfirmedAt: user.adultConfirmedAt } };
+  }
+
   /**
    * Turns the signed-in guest into a regular account in place: the row (and so
    * the history, scores and room seats) stays, only the identity changes.
@@ -194,7 +230,7 @@ export class AuthService {
    */
   async upgradeGuest(
     id: number,
-    dto: CreateUserDto,
+    dto: RegisterDto,
   ): Promise<typeHttpResponse<{ user: UserEntity }>> {
     try {
       const guest = await this.userRepository.findOne({ where: { id } });
@@ -235,6 +271,7 @@ export class AuthService {
       guest.password = await hash(dto.password, 10);
       guest.color = dto.color;
       guest.dateRecover = dto.dateRecover;
+      guest.adultConfirmedAt = new Date();
       guest.guestKeyHash = null;
 
       const data = await this.userRepository.save(guest);
@@ -267,9 +304,10 @@ export class AuthService {
         );
       }
 
-      const target = await this.userRepository.findOne({
-        where: { username: dto.username },
-      });
+      const login = dto.username.trim();
+      const target = login.includes("@")
+        ? await this.userRepository.findOne({ where: { email: normalizeEmail(login) } })
+        : await this.findByNickname(login);
       const valid = await compare(
         dto.password,
         target?.password ?? DUMMY_PASSWORD_HASH,
@@ -278,6 +316,14 @@ export class AuthService {
         throw new HttpException(
           errorMessageValidation.invalidCredentials,
           HttpStatus.UNAUTHORIZED,
+        );
+      }
+
+      if (!target.emailVerifiedAt) {
+        // the target must be a playable account: confirm (or add) the mailbox first
+        throw new HttpException(
+          { statusCode: HttpStatus.FORBIDDEN, code: "EMAIL_NOT_VERIFIED", message: "EMAIL_NOT_VERIFIED" },
+          HttpStatus.FORBIDDEN,
         );
       }
 
@@ -482,6 +528,12 @@ export class AuthService {
         | "customers"
         | "friend"
         | "rooms"
+        | "email"
+        | "emailVerifiedAt"
+        | "birthDate"
+        | "googleSub"
+        | "newsOptIn"
+        | "emailStatus"
       >[];
       pages: number;
     }>

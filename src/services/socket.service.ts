@@ -1,3 +1,4 @@
+import { canPlay } from "./account.rules";
 import { Injectable } from "@nestjs/common";
 import { InjectRepository } from "@nestjs/typeorm";
 import { parse } from "cookie";
@@ -36,7 +37,7 @@ export class SocketService {
     const id = payload.sub.id;
 
     const user = await this.userRepository.findOne({ where: { id } });
-    if (!user) {
+    if (!user || !canPlay(user)) {
       throw new Error("unauthorized");
     }
 

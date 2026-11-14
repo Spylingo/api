@@ -39,6 +39,16 @@ export class CreateRoomDto {
   @IsObject({ message: errorMessageValidation.type('Mechanics', 'object') })
   mechanics?: Record<string, boolean>;
 
+  /** play a word set of the player (own or bought) instead of a category */
+  @IsOptional()
+  @IsNumber({}, { message: errorMessageValidation.type('Word set', 'number') })
+  wordSetId?: number;
+
+  /** a room "for the company": its games count in that company's statistics */
+  @IsOptional()
+  @IsNumber({}, { message: errorMessageValidation.type('Company', 'number') })
+  companyId?: number;
+
   @IsNotEmpty({ message: errorMessageValidation.empty('Creator') })
   @IsNumber({}, { message: errorMessageValidation.type('Creator', 'number') })
   creator: number;
@@ -50,6 +60,7 @@ export class CreateRoomDto {
   })
   countWords: number;
 
+  @ValidateIf((o) => !o.wordSetId)
   @IsNotEmpty({ message: errorMessageValidation.empty('Category words') })
   @IsNumber(
     {},
@@ -57,6 +68,7 @@ export class CreateRoomDto {
   )
   categoryWords: number;
 
+  @ValidateIf((o) => !o.wordSetId)
   @IsNotEmpty({ message: errorMessageValidation.empty('Language words') })
   @IsNumber(
     {},

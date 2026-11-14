@@ -10,7 +10,7 @@ import {
 } from "@nestjs/common";
 
 import { UserService } from "@services";
-import { Auth } from "@middleware";
+import { AdminAuth } from "@middleware";
 import {
   ChartRegistrationUserDto,
   ChartTypesUserDto,
@@ -24,43 +24,43 @@ import { DefaultIdDto } from "@utils/class/defaultId.dto";
 export class UserController {
   constructor(private readonly userService: UserService) {}
 
-  @Auth(10)
+  @AdminAuth(10)
   @Post()
   create(@Body() dto: CreateUserDto) {
     return this.userService.create(dto);
   }
 
-  @Auth(10)
+  @AdminAuth(10)
   @Get()
   findAll(@Query() params: FindAllUserDto) {
     return this.userService.findAll(params);
   }
 
-  @Auth(2)
+  @AdminAuth(2)
   @Get("/types-users")
   chartUserTypes(@Query() params: ChartTypesUserDto) {
     return this.userService.typesUsers(params);
   }
 
-  @Auth(2)
+  @AdminAuth(2)
   @Get("/chart-registration")
   chartRegistrationUsers(@Query() params: ChartRegistrationUserDto) {
     return this.userService.chartRegistrationUsers(params);
   }
 
-  @Auth(10)
+  @AdminAuth(10)
   @Get(":id")
   findOne(@Param("id") id: string) {
     return this.userService.findOne(+id);
   }
 
-  @Auth(10)
+  @AdminAuth(10)
   @Patch()
   update(@Body() updateUserDto: UpdateUserDto) {
     return this.userService.update(updateUserDto);
   }
 
-  @Auth(10)
+  @AdminAuth(10)
   @Delete()
   remove(@Body() body: DefaultIdDto) {
     return this.userService.remove(body);

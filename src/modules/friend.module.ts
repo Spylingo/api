@@ -1,5 +1,6 @@
 import { Module } from "@nestjs/common";
 import { SocketModule } from "modules/socket.module";
+import { EconomyModule } from "modules/economy.module";
 
 import { FriendController } from "@controllers";
 import { FriendService } from "@services";
@@ -15,6 +16,7 @@ import { JwtModule } from "@nestjs/jwt";
 @Module({
   imports: [
     SocketModule,
+    EconomyModule,
     TypeOrmModule.forFeature([
       FriendEntity,
       RequestFriendEntity,

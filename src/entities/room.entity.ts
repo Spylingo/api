@@ -29,6 +29,14 @@ export class RoomEntity {
   @Column({ type: "varchar", length: 10 })
   status: RoomStatus;
 
+  /** Academy class this room belongs to (lesson room): no stickers, only the class can join */
+  @Column({ type: "integer", nullable: true })
+  classId?: number | null;
+
+  /** Company this room was created for (its games count in the company statistics) */
+  @Column({ type: "integer", nullable: true })
+  companyId?: number | null;
+
   @Column({ type: "integer" })
   countWords: number;
 

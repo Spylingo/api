@@ -8,7 +8,7 @@ import {
 } from "@nestjs/common";
 
 import { FriendService } from "@services";
-import { Auth } from "@middleware";
+import { Auth, AdminAuth } from "@middleware";
 import { DefaultIdDto } from "@utils/class";
 import { AuthUser } from "@utils/decorators";
 import { AuthPayload } from "@utils/auth";
@@ -19,7 +19,7 @@ import { CreateFriendDto, FindAllFriend, FindAllFriendUser } from "@dto/friend";
 export class FriendController {
   constructor(private readonly friendService: FriendService) {}
 
-  @Auth(10)
+  @AdminAuth(10)
   @Post()
   create(@Body() body: CreateFriendDto) {
     return this.friendService.create(body);
@@ -37,7 +37,7 @@ export class FriendController {
     return this.friendService.findAllUser(params, token);
   }
 
-  @Auth(10)
+  @AdminAuth(10)
   @Get()
   findAll(@Query() params: FindAllFriend) {
     return this.friendService.findAll(params);
@@ -49,7 +49,7 @@ export class FriendController {
     return this.friendService.removeUser(body, token);
   }
 
-  @Auth(10)
+  @AdminAuth(10)
   @Delete()
   remove(@Body() body: DefaultIdDto) {
     return this.friendService.remove(body);

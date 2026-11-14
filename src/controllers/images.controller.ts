@@ -9,7 +9,7 @@ import {
 import { FileInterceptor } from "@nestjs/platform-express";
 
 import { ImagesService } from "@services";
-import { Auth } from "@middleware";
+import { Auth, AdminAuth } from "@middleware";
 import { AuthUser } from "@utils/decorators";
 import { AuthPayload } from "@utils/auth";
 
@@ -33,7 +33,7 @@ export class ImagesController {
     return this.imageService.delete(token);
   }
 
-  @Auth(10)
+  @AdminAuth(10)
   @Post("admin")
   @UseInterceptors(FileInterceptor("image"))
   async uploadAdmin(
@@ -43,7 +43,7 @@ export class ImagesController {
     return this.imageService.updateAdmin({ id: Number(body?.id), file });
   }
 
-  @Auth(10)
+  @AdminAuth(10)
   @Delete("admin")
   deleteAdmin(@Body() body: { id?: number }) {
     return this.imageService.deleteAdmin(body?.id);

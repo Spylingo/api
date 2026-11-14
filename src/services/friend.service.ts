@@ -1,4 +1,4 @@
-import { HttpException, HttpStatus, Injectable } from "@nestjs/common";
+import { HttpException, HttpStatus, Injectable, Optional } from "@nestjs/common";
 
 import { CreateFriendDto, FindAllFriend, FindAllFriendUser } from "@dto/friend";
 import { InjectRepository } from "@nestjs/typeorm";
@@ -14,6 +14,7 @@ import { typeHttpResponse } from "@utils/types";
 import { AuthPayload } from "@utils/auth";
 import { errorMessageValidation } from "@utils/constance/errors";
 import { SocialService } from "services/social.service";
+import { EconomyService } from "services/economy.service";
 import { findPaginationWithParams } from "@utils/helpers";
 
 @Injectable()
@@ -28,6 +29,7 @@ export class FriendService {
     @InjectRepository(BlockEntity)
     private readonly blockRepository: Repository<BlockEntity>,
     private readonly social: SocialService,
+    @Optional() private readonly economy?: EconomyService,
   ) {}
 
   private checkBlock(user: number, block: number): Promise<boolean> {
@@ -265,6 +267,11 @@ export class FriendService {
         };
       }
 
+      const supporters =
+        (await this.economy?.supportersAmong(
+          data.list.map((request: any) => request.friend.id),
+        )) ?? new Set<number>();
+
       const list: any = data.list.map((request: any) => {
         return {
           id: request.id,
@@ -279,6 +286,7 @@ export class FriendService {
             wins: request.friend.wins,
             lose: request.friend.lose,
             createdAt: request.friend.createdAt,
+            supporter: supporters.has(request.friend.id),
           },
         };
       });

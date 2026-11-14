@@ -7,7 +7,7 @@ import {
   Query,
 } from "@nestjs/common";
 
-import { Auth } from "@middleware";
+import { Auth, AdminAuth } from "@middleware";
 import { BlockService } from "services/block.service";
 import { AuthUser } from "@utils/decorators";
 import { AuthPayload } from "@utils/auth";
@@ -25,7 +25,7 @@ export class BlockController {
     return this.blockService.createUser(createDto, token);
   }
 
-  @Auth(10)
+  @AdminAuth(10)
   @Post()
   create(@Body() createDto: CreateDto) {
     return this.blockService.create(createDto);
@@ -37,7 +37,7 @@ export class BlockController {
     return this.blockService.removeUser(body, token);
   }
 
-  @Auth(10)
+  @AdminAuth(10)
   @Delete()
   remove(@Body() body: DefaultIdDto) {
     return this.blockService.remove(body);
@@ -49,7 +49,7 @@ export class BlockController {
     return this.blockService.findAllUser(params, token);
   }
 
-  @Auth(10)
+  @AdminAuth(10)
   @Get()
   findAll(@Query() params: FindAllBlock) {
     return this.blockService.findAll(params);
